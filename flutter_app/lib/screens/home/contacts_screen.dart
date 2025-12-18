@@ -1,0 +1,637 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:provider/provider.dart';
+import '../../providers/auth_provider.dart';
+import '../../services/contacts_service.dart';
+import '../../services/websocket_service.dart';
+import '../call/incoming_call_screen.dart';
+import '../call/call_screen.dart';
+import '../../widgets/glass_container.dart';
+
+class ContactsScreen extends StatefulWidget {
+  const ContactsScreen({super.key});
+
+  @override
+  State<ContactsScreen> createState() => _ContactsScreenState();
+}
+
+class _ContactsScreenState extends State<ContactsScreen> {
+  final ContactsService _contactsService = ContactsService();
+  WebSocketService? _wsService;
+  List<Map<String, dynamic>> _contacts = [];
+  List<Map<String, dynamic>> _incomingRequests = [];
+  List<Map<String, dynamic>> _outgoingRequests = [];
+  bool _isLoading = true;
+  final TextEditingController _usernameController = TextEditingController();
+  StreamSubscription? _wsSubscription;
+  bool _wsInitialized = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _loadContacts();
+  }
+  
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (!_wsInitialized) {
+      _wsService = Provider.of<WebSocketService>(context, listen: false);
+      _connectWebSocket();
+      _wsInitialized = true;
+    }
+  }
+
+  Future<void> _connectWebSocket() async {
+    try {
+      print('ContactsScreen: Connecting to WebSocket...');
+      
+      // Cancel existing subscription before reconnecting
+      await _wsSubscription?.cancel();
+      _wsSubscription = null;
+      
+      await _wsService!.connect();
+      print('ContactsScreen: WebSocket connected successfully');
+      
+      // Listen for incoming calls - subscribe AFTER successful connection
+      _wsSubscription = _wsService!.messageStream.listen((message) {
+        print('ContactsScreen: Received message: ${message['type']}');
+        
+        // Only handle call_offer in ContactsScreen, ignore other messages
+        if (message['type'] == 'call_offer') {
+          final fromUserId = message['from_user_id'];
+          final callId = message['call_id'];
+          print('ContactsScreen: Incoming call from user $fromUserId, call_id: $callId');
+          
+          // Find contact by user_id
+          try {
+            final contact = _contacts.firstWhere(
+              (c) => c['id'] == fromUserId,
+            );
+            
+            print('ContactsScreen: Found contact: ${contact['username']}');
+            if (mounted) {
+              // Show incoming call screen with accept/reject buttons
+              final offer = message['offer'];
+              Navigator.of(context).push(
+                MaterialPageRoute(
+                  builder: (_) => IncomingCallScreen(
+                    contactId: fromUserId,
+                    contactUsername: contact['username'] ?? 'Unknown',
+                    callId: callId,
+                    offer: offer ?? {},
+                  ),
+                ),
+              );
+            }
+          } catch (e) {
+            print('ContactsScreen: Contact not found for user $fromUserId: $e');
+            print('ContactsScreen: Available contacts: ${_contacts.map((c) => c['id']).toList()}');
+          }
+        }
+        // Ignore other message types in ContactsScreen (they're handled in CallScreen)
+      });
+      print('ContactsScreen: WebSocket listener set up');
+    } catch (e) {
+      print('ContactsScreen: WebSocket connection error: $e');
+      // Try to reconnect after a delay
+      Future.delayed(const Duration(seconds: 2), () {
+        if (mounted && _wsService != null) {
+          print('ContactsScreen: Attempting to reconnect WebSocket...');
+          _connectWebSocket();
+        }
+      });
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка подключения WebSocket: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _loadContacts() async {
+    setState(() => _isLoading = true);
+    try {
+      final contacts = await _contactsService.getContacts();
+      final incoming = await _contactsService.getIncomingRequests();
+      final outgoing = await _contactsService.getOutgoingRequests();
+      setState(() {
+        _contacts = contacts;
+        _incomingRequests = incoming;
+        _outgoingRequests = outgoing;
+        _isLoading = false;
+      });
+    } catch (e) {
+      setState(() => _isLoading = false);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка загрузки контактов: $e')),
+        );
+      }
+    }
+  }
+  
+  Future<void> _acceptRequest(int requestId) async {
+    try {
+      await _contactsService.acceptFriendRequest(requestId);
+      await _loadContacts(); // Автоматически обновляем списки
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Запрос принят')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка: $e')),
+        );
+      }
+    }
+  }
+  
+  Future<void> _rejectRequest(int requestId) async {
+    try {
+      await _contactsService.rejectFriendRequest(requestId);
+      await _loadContacts(); // Автоматически обновляем списки
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Запрос отклонен')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка: $e')),
+        );
+      }
+    }
+  }
+
+  Future<void> _addContact() async {
+    final username = _usernameController.text.trim();
+    if (username.isEmpty) return;
+
+    try {
+      await _contactsService.addContact(username);
+      _usernameController.clear();
+      Navigator.of(context).pop();
+      // Автоматически обновляем списки
+      await _loadContacts();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Запрос на дружбу отправлен')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка: $e')),
+        );
+      }
+    }
+  }
+  
+  Future<void> _cancelRequest(int requestId) async {
+    try {
+      await _contactsService.cancelFriendRequest(requestId);
+      await _loadContacts();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Запрос отменен')),
+        );
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка: $e')),
+        );
+      }
+    }
+  }
+
+  void _showFriendRequestsDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => _FriendRequestsDialog(
+        incomingRequests: _incomingRequests,
+        outgoingRequests: _outgoingRequests,
+        onAccept: (id) {
+          Navigator.of(context).pop();
+          _acceptRequest(id);
+        },
+        onReject: (id) {
+          Navigator.of(context).pop();
+          _rejectRequest(id);
+        },
+        onCancel: (id) {
+          Navigator.of(context).pop();
+          _cancelRequest(id);
+        },
+        onRefresh: () => _loadContacts(),
+      ),
+    );
+  }
+
+  void _showAddContactDialog() {
+    showDialog(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Добавить контакт'),
+        content: TextField(
+          controller: _usernameController,
+          decoration: const InputDecoration(
+            labelText: 'Имя пользователя',
+            border: OutlineInputBorder(),
+          ),
+          autofocus: true,
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(),
+            child: const Text('Отмена'),
+          ),
+          ElevatedButton(
+            onPressed: _addContact,
+            child: const Text('Добавить'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  void _startCall(Map<String, dynamic> contact) {
+    // Only allow calls to accepted friends
+    if (contact['is_accepted'] != true) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Можно звонить только принятым друзьям')),
+      );
+      return;
+    }
+    
+    Navigator.of(context).push(
+      MaterialPageRoute(
+        builder: (_) => CallScreen(
+          contactId: contact['id'],
+          contactUsername: contact['username'],
+          isInitiator: true,
+        ),
+      ),
+    );
+  }
+
+  @override
+  void dispose() {
+    _wsSubscription?.cancel();
+    _usernameController.dispose();
+    // Don't dispose WebSocketService - it's shared across screens
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      extendBodyBehindAppBar: true,
+      appBar: AppBar(
+        title: const Text('Контакты'),
+        actions: [
+          Stack(
+            children: [
+              IconButton(
+                icon: const Icon(Icons.notifications_outlined),
+                onPressed: _showFriendRequestsDialog,
+                tooltip: 'Запросы на дружбу',
+              ),
+              if (_incomingRequests.isNotEmpty)
+                Positioned(
+                  right: 8,
+                  top: 8,
+                  child: Container(
+                    padding: const EdgeInsets.all(4),
+                    decoration: const BoxDecoration(
+                      color: Colors.redAccent,
+                      shape: BoxShape.circle,
+                    ),
+                    constraints: const BoxConstraints(
+                      minWidth: 16,
+                      minHeight: 16,
+                    ),
+                    child: Text(
+                      '${_incomingRequests.length}',
+                      style: const TextStyle(
+                        color: Colors.white,
+                        fontSize: 10,
+                      ),
+                      textAlign: TextAlign.center,
+                    ),
+                  ),
+                ),
+            ],
+          ),
+          IconButton(
+            icon: const Icon(Icons.person_add_alt_1_rounded),
+            onPressed: _showAddContactDialog,
+            tooltip: 'Добавить контакт',
+          ),
+          IconButton(
+            icon: const Icon(Icons.logout_rounded),
+            onPressed: () async {
+              final authProvider = Provider.of<AuthProvider>(context, listen: false);
+              await authProvider.logout();
+              if (mounted) {
+                Navigator.of(context).pushReplacementNamed('/login');
+              }
+            },
+            tooltip: 'Выйти',
+          ),
+        ],
+      ),
+      body: Container(
+        decoration: const BoxDecoration(
+          gradient: LinearGradient(
+            begin: Alignment.topLeft,
+            end: Alignment.bottomRight,
+            colors: [
+              Color(0xFF020617),
+              Color(0xFF0B1120),
+              Color(0xFF111827),
+            ],
+          ),
+        ),
+        child: _isLoading
+            ? const Center(child: CircularProgressIndicator())
+            : _contacts.isEmpty
+                ? Center(
+                    child: Column(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        const Icon(Icons.contacts, size: 72, color: Colors.grey),
+                        const SizedBox(height: 16),
+                        const Text(
+                          'Нет контактов',
+                          style: TextStyle(fontSize: 18, color: Colors.white70),
+                        ),
+                        const SizedBox(height: 8),
+                        ElevatedButton.icon(
+                          onPressed: _showAddContactDialog,
+                          icon: const Icon(Icons.person_add),
+                          label: const Text('Добавить контакт'),
+                        ),
+                      ],
+                    ),
+                  )
+                : RefreshIndicator(
+                    onRefresh: _loadContacts,
+                    child: ListView.builder(
+                      padding: const EdgeInsets.fromLTRB(16, 100, 16, 24),
+                      itemCount: _contacts.length,
+                      itemBuilder: (context, index) {
+                        final contact = _contacts[index];
+                        final username = contact['username'] as String;
+                        final email = contact['email'] as String;
+                        final isAccepted = contact['is_accepted'] == true;
+
+                        return GlassContainer(
+                          margin: const EdgeInsets.only(bottom: 12),
+                          padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
+                          child: Row(
+                            children: [
+                              Container(
+                                width: 44,
+                                height: 44,
+                                decoration: const BoxDecoration(
+                                  shape: BoxShape.circle,
+                                  gradient: LinearGradient(
+                                    colors: [Color(0xFF4F46E5), Color(0xFF06B6D4)],
+                                  ),
+                                ),
+                                child: Center(
+                                  child: Text(
+                                    username[0].toUpperCase(),
+                                    style: const TextStyle(
+                                      color: Colors.white,
+                                      fontSize: 20,
+                                      fontWeight: FontWeight.w600,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 12),
+                              Expanded(
+                                child: Column(
+                                  crossAxisAlignment: CrossAxisAlignment.start,
+                                  children: [
+                                    Text(
+                                      username,
+                                      style: const TextStyle(
+                                        fontSize: 16,
+                                        fontWeight: FontWeight.w600,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 2),
+                                    Text(
+                                      email,
+                                      style: TextStyle(
+                                        color: Colors.white.withOpacity(0.7),
+                                        fontSize: 13,
+                                      ),
+                                    ),
+                                    if (!isAccepted)
+                                      Padding(
+                                        padding: const EdgeInsets.only(top: 4),
+                                        child: Text(
+                                          'Ожидает подтверждения',
+                                          style: TextStyle(
+                                            color: Colors.amberAccent.withOpacity(0.9),
+                                            fontSize: 11,
+                                          ),
+                                        ),
+                                      ),
+                                  ],
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                              IconButton(
+                                icon: const Icon(Icons.phone_rounded),
+                                color: isAccepted ? const Color(0xFF22C55E) : Colors.grey,
+                                onPressed: () => _startCall(contact),
+                                tooltip: isAccepted ? 'Позвонить' : 'Можно звонить только принятым друзьям',
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+      ),
+    );
+  }
+}
+
+class _FriendRequestsDialog extends StatefulWidget {
+  final List<Map<String, dynamic>> incomingRequests;
+  final List<Map<String, dynamic>> outgoingRequests;
+  final Function(int) onAccept;
+  final Function(int) onReject;
+  final Function(int) onCancel;
+  final VoidCallback onRefresh;
+
+  const _FriendRequestsDialog({
+    required this.incomingRequests,
+    required this.outgoingRequests,
+    required this.onAccept,
+    required this.onReject,
+    required this.onCancel,
+    required this.onRefresh,
+  });
+
+  @override
+  State<_FriendRequestsDialog> createState() => _FriendRequestsDialogState();
+}
+
+class _FriendRequestsDialogState extends State<_FriendRequestsDialog> with SingleTickerProviderStateMixin {
+  late TabController _tabController;
+
+  @override
+  void initState() {
+    super.initState();
+    _tabController = TabController(length: 2, vsync: this);
+  }
+
+  @override
+  void dispose() {
+    _tabController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('Запросы на дружбу'),
+      content: SizedBox(
+        width: double.maxFinite,
+        height: 400,
+        child: Column(
+          children: [
+            TabBar(
+              controller: _tabController,
+              tabs: [
+                Tab(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('Входящие'),
+                      if (widget.incomingRequests.isNotEmpty)
+                        Container(
+                          margin: const EdgeInsets.only(left: 8),
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: const BoxDecoration(
+                            color: Colors.red,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Text(
+                            '${widget.incomingRequests.length}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+                Tab(
+                  child: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      const Text('Исходящие'),
+                      if (widget.outgoingRequests.isNotEmpty)
+                        Container(
+                          margin: const EdgeInsets.only(left: 8),
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
+                          decoration: const BoxDecoration(
+                            color: Colors.blue,
+                            shape: BoxShape.circle,
+                          ),
+                          child: Text(
+                            '${widget.outgoingRequests.length}',
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+            Expanded(
+              child: TabBarView(
+                controller: _tabController,
+                children: [
+                  // Входящие запросы
+                  widget.incomingRequests.isEmpty
+                      ? const Center(child: Text('Нет входящих запросов'))
+                      : ListView.builder(
+                          itemCount: widget.incomingRequests.length,
+                          itemBuilder: (context, index) {
+                            final request = widget.incomingRequests[index];
+                            return ListTile(
+                              leading: CircleAvatar(
+                                child: Text(request['username'][0].toUpperCase()),
+                              ),
+                              title: Text(request['username']),
+                              subtitle: Text(request['email']),
+                              trailing: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  IconButton(
+                                    icon: const Icon(Icons.check, color: Colors.green),
+                                    onPressed: () => widget.onAccept(request['id']),
+                                  ),
+                                  IconButton(
+                                    icon: const Icon(Icons.close, color: Colors.red),
+                                    onPressed: () => widget.onReject(request['id']),
+                                  ),
+                                ],
+                              ),
+                            );
+                          },
+                        ),
+                  // Исходящие запросы
+                  widget.outgoingRequests.isEmpty
+                      ? const Center(child: Text('Нет исходящих запросов'))
+                      : ListView.builder(
+                          itemCount: widget.outgoingRequests.length,
+                          itemBuilder: (context, index) {
+                            final request = widget.outgoingRequests[index];
+                            return ListTile(
+                              leading: CircleAvatar(
+                                child: Text(request['username'][0].toUpperCase()),
+                              ),
+                              title: Text(request['username']),
+                              subtitle: Text(request['email']),
+                              trailing: IconButton(
+                                icon: const Icon(Icons.delete, color: Colors.red),
+                                onPressed: () => widget.onCancel(request['id']),
+                                tooltip: 'Отменить запрос',
+                              ),
+                            );
+                          },
+                        ),
+                ],
+              ),
+            ),
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.of(context).pop(),
+          child: const Text('Закрыть'),
+        ),
+      ],
+    );
+  }
+}
+

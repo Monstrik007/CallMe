@@ -25,6 +25,7 @@ class _ContactsScreenState extends State<ContactsScreen> {
   final TextEditingController _usernameController = TextEditingController();
   StreamSubscription? _wsSubscription;
   bool _wsInitialized = false;
+  bool _isDialogOpen = false;
 
   @override
   void initState() {
@@ -53,11 +54,10 @@ class _ContactsScreenState extends State<ContactsScreen> {
       await _wsService!.connect();
       print('ContactsScreen: WebSocket connected successfully');
       
-      // Listen for incoming calls - subscribe AFTER successful connection
+      // Listen for incoming calls and friend request notifications
       _wsSubscription = _wsService!.messageStream.listen((message) {
         print('ContactsScreen: Received message: ${message['type']}');
         
-        // Only handle call_offer in ContactsScreen, ignore other messages
         if (message['type'] == 'call_offer') {
           final fromUserId = message['from_user_id'];
           final callId = message['call_id'];
@@ -88,8 +88,138 @@ class _ContactsScreenState extends State<ContactsScreen> {
             print('ContactsScreen: Contact not found for user $fromUserId: $e');
             print('ContactsScreen: Available contacts: ${_contacts.map((c) => c['id']).toList()}');
           }
+        } else if (message['type'] == 'friend_request_received') {
+          // Новая входящая заявка в друзья
+          print('ContactsScreen: New friend request received from user ${message['from_user_id']}');
+          print('ContactsScreen: Full message: $message');
+          if (mounted) {
+            // Обновляем списки и ждем завершения
+            _loadContacts().then((_) {
+              if (mounted) {
+                setState(() {}); // Принудительно обновляем UI
+                // Если диалог открыт, пересоздаем его с новыми данными
+                if (_isDialogOpen) {
+                  Navigator.of(context).pop();
+                  _isDialogOpen = false;
+                  Future.delayed(const Duration(milliseconds: 200), () {
+                    if (mounted) {
+                      _showFriendRequestsDialog();
+                    }
+                  });
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('Новая заявка в друзья от ${message['from_username']}'),
+                    action: SnackBarAction(
+                      label: 'Открыть',
+                      onPressed: () => _showFriendRequestsDialog(),
+                    ),
+                    duration: const Duration(seconds: 4),
+                  ),
+                );
+              }
+            });
+          }
+        } else if (message['type'] == 'friend_request_accepted') {
+          // Заявка принята - обновляем списки контактов и заявок
+          print('ContactsScreen: Friend request accepted by user ${message['from_user_id']}');
+          print('ContactsScreen: Full message: $message');
+          if (mounted) {
+            // Обновляем все списки - контакты, входящие и исходящие заявки
+            _loadContacts().then((_) {
+              if (mounted) {
+                // Дополнительно обновляем UI
+                setState(() {
+                  // Принудительно обновляем состояние
+                });
+                print('ContactsScreen: Contacts reloaded after friend request accepted');
+                print('ContactsScreen: Current contacts count: ${_contacts.length}');
+                // Если диалог открыт, пересоздаем его с новыми данными
+                if (_isDialogOpen) {
+                  Navigator.of(context).pop();
+                  _isDialogOpen = false;
+                  Future.delayed(const Duration(milliseconds: 200), () {
+                    if (mounted) {
+                      _showFriendRequestsDialog();
+                    }
+                  });
+                }
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('${message['from_username']} принял(а) вашу заявку в друзья'),
+                    duration: const Duration(seconds: 3),
+                  ),
+                );
+              }
+            }).catchError((error) {
+              print('ContactsScreen: Error reloading contacts after friend request accepted: $error');
+            });
+          }
+        } else if (message['type'] == 'friend_request_rejected') {
+          // Заявка отклонена - обновляем списки
+          print('ContactsScreen: Friend request rejected by user ${message['from_user_id']}');
+          if (mounted) {
+            // Обновляем списки и ждем завершения
+            _loadContacts().then((_) {
+              if (mounted) {
+                setState(() {}); // Принудительно обновляем UI
+                // Если диалог открыт, пересоздаем его с новыми данными
+                if (_isDialogOpen) {
+                  Navigator.of(context).pop();
+                  _isDialogOpen = false;
+                  Future.delayed(const Duration(milliseconds: 200), () {
+                    if (mounted) {
+                      _showFriendRequestsDialog();
+                    }
+                  });
+                }
+              }
+            });
+          }
+        } else if (message['type'] == 'friend_request_cancelled') {
+          // Заявка отменена - обновляем списки
+          print('ContactsScreen: Friend request cancelled by user ${message['from_user_id']}');
+          if (mounted) {
+            // Обновляем списки и ждем завершения
+            _loadContacts().then((_) {
+              if (mounted) {
+                setState(() {}); // Принудительно обновляем UI
+                // Если диалог открыт, пересоздаем его с новыми данными
+                if (_isDialogOpen) {
+                  Navigator.of(context).pop();
+                  _isDialogOpen = false;
+                  Future.delayed(const Duration(milliseconds: 200), () {
+                    if (mounted) {
+                      _showFriendRequestsDialog();
+                    }
+                  });
+                }
+              }
+            });
+          }
+        } else if (message['type'] == 'contact_deleted') {
+          // Контакт удален - обновляем списки
+          print('ContactsScreen: Contact deleted by user ${message['from_user_id']}');
+          print('ContactsScreen: Full message: $message');
+          if (mounted) {
+            // Обновляем списки и ждем завершения
+            _loadContacts().then((_) {
+              if (mounted) {
+                setState(() {}); // Принудительно обновляем UI
+                print('ContactsScreen: Contacts reloaded after contact deleted');
+                print('ContactsScreen: Current contacts count: ${_contacts.length}');
+                ScaffoldMessenger.of(context).showSnackBar(
+                  SnackBar(
+                    content: Text('${message['from_username']} удалил(а) вас из друзей'),
+                    duration: const Duration(seconds: 3),
+                  ),
+                );
+              }
+            }).catchError((error) {
+              print('ContactsScreen: Error reloading contacts after contact deleted: $error');
+            });
+          }
         }
-        // Ignore other message types in ContactsScreen (they're handled in CallScreen)
       });
       print('ContactsScreen: WebSocket listener set up');
     } catch (e) {
@@ -110,20 +240,25 @@ class _ContactsScreenState extends State<ContactsScreen> {
   }
 
   Future<void> _loadContacts() async {
+    if (!mounted) return;
     setState(() => _isLoading = true);
     try {
       final contacts = await _contactsService.getContacts();
       final incoming = await _contactsService.getIncomingRequests();
       final outgoing = await _contactsService.getOutgoingRequests();
-      setState(() {
-        _contacts = contacts;
-        _incomingRequests = incoming;
-        _outgoingRequests = outgoing;
-        _isLoading = false;
-      });
-    } catch (e) {
-      setState(() => _isLoading = false);
       if (mounted) {
+        setState(() {
+          _contacts = contacts;
+          _incomingRequests = incoming;
+          _outgoingRequests = outgoing;
+          _isLoading = false;
+        });
+        print('ContactsScreen: Contacts loaded - contacts: ${contacts.length}, incoming: ${incoming.length}, outgoing: ${outgoing.length}');
+      }
+    } catch (e) {
+      print('ContactsScreen: Error loading contacts: $e');
+      if (mounted) {
+        setState(() => _isLoading = false);
         ScaffoldMessenger.of(context).showSnackBar(
           SnackBar(content: Text('Ошибка загрузки контактов: $e')),
         );
@@ -208,28 +343,64 @@ class _ContactsScreenState extends State<ContactsScreen> {
       }
     }
   }
+  
+  Future<void> _deleteContact(int contactId, String username) async {
+    try {
+      // Удаляем локально для мгновенной обратной связи
+      setState(() {
+        _contacts.removeWhere((contact) => contact['id'] == contactId);
+      });
+      
+      await _contactsService.deleteContact(contactId);
+      
+      // WebSocket уведомление обновит список автоматически для обоих пользователей
+      // Но обновим и здесь для надежности
+      await _loadContacts();
+      
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('$username удален из друзей')),
+        );
+      }
+    } catch (e) {
+      // В случае ошибки обновляем список из сервера
+      await _loadContacts();
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Ошибка удаления: $e')),
+        );
+      }
+    }
+  }
 
   void _showFriendRequestsDialog() {
+    _isDialogOpen = true;
     showDialog(
       context: context,
       builder: (context) => _FriendRequestsDialog(
+        key: ValueKey('${_incomingRequests.length}_${_outgoingRequests.length}'), // Ключ для пересоздания при изменении данных
         incomingRequests: _incomingRequests,
         outgoingRequests: _outgoingRequests,
         onAccept: (id) {
+          _isDialogOpen = false;
           Navigator.of(context).pop();
           _acceptRequest(id);
         },
         onReject: (id) {
+          _isDialogOpen = false;
           Navigator.of(context).pop();
           _rejectRequest(id);
         },
         onCancel: (id) {
+          _isDialogOpen = false;
           Navigator.of(context).pop();
           _cancelRequest(id);
         },
         onRefresh: () => _loadContacts(),
       ),
-    );
+    ).then((_) {
+      _isDialogOpen = false;
+    });
   }
 
   void _showAddContactDialog() {
@@ -389,8 +560,9 @@ class _ContactsScreenState extends State<ContactsScreen> {
                         final username = contact['username'] as String;
                         final email = contact['email'] as String;
                         final isAccepted = contact['is_accepted'] == true;
+                        final contactId = contact['id'] as int;
 
-                        return GlassContainer(
+                        final contactWidget = GlassContainer(
                           margin: const EdgeInsets.only(bottom: 12),
                           padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
                           child: Row(
@@ -459,6 +631,56 @@ class _ContactsScreenState extends State<ContactsScreen> {
                             ],
                           ),
                         );
+                        
+                        // Обертываем в Dismissible только для принятых друзей
+                        if (isAccepted) {
+                          return Dismissible(
+                            key: Key('contact_$contactId'),
+                            direction: DismissDirection.endToStart, // Свайп влево
+                            background: Container(
+                              margin: const EdgeInsets.only(bottom: 12),
+                              decoration: BoxDecoration(
+                                color: Colors.red,
+                                borderRadius: BorderRadius.circular(12),
+                              ),
+                              alignment: Alignment.centerRight,
+                              padding: const EdgeInsets.only(right: 20),
+                              child: const Icon(
+                                Icons.delete,
+                                color: Colors.white,
+                                size: 32,
+                              ),
+                            ),
+                            confirmDismiss: (direction) async {
+                              // Показываем диалог подтверждения
+                              final confirmed = await showDialog<bool>(
+                                context: context,
+                                builder: (context) => AlertDialog(
+                                  title: const Text('Удалить друга?'),
+                                  content: Text('Вы уверены, что хотите удалить $username из друзей? Это действие нельзя отменить.'),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.of(context).pop(false),
+                                      child: const Text('Отмена'),
+                                    ),
+                                    TextButton(
+                                      onPressed: () => Navigator.of(context).pop(true),
+                                      style: TextButton.styleFrom(foregroundColor: Colors.red),
+                                      child: const Text('Удалить'),
+                                    ),
+                                  ],
+                                ),
+                              );
+                              return confirmed ?? false;
+                            },
+                            onDismissed: (direction) {
+                              _deleteContact(contactId, username);
+                            },
+                            child: contactWidget,
+                          );
+                        } else {
+                          return contactWidget;
+                        }
                       },
                     ),
                   ),
@@ -476,6 +698,7 @@ class _FriendRequestsDialog extends StatefulWidget {
   final VoidCallback onRefresh;
 
   const _FriendRequestsDialog({
+    super.key,
     required this.incomingRequests,
     required this.outgoingRequests,
     required this.onAccept,
@@ -490,11 +713,36 @@ class _FriendRequestsDialog extends StatefulWidget {
 
 class _FriendRequestsDialogState extends State<_FriendRequestsDialog> with SingleTickerProviderStateMixin {
   late TabController _tabController;
+  late List<Map<String, dynamic>> _incomingRequests;
+  late List<Map<String, dynamic>> _outgoingRequests;
 
   @override
   void initState() {
     super.initState();
     _tabController = TabController(length: 2, vsync: this);
+    _incomingRequests = List.from(widget.incomingRequests);
+    _outgoingRequests = List.from(widget.outgoingRequests);
+  }
+
+  @override
+  void didUpdateWidget(_FriendRequestsDialog oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    // Обновляем списки при изменении данных в виджете
+    if (_listChanged(oldWidget.incomingRequests, widget.incomingRequests) ||
+        _listChanged(oldWidget.outgoingRequests, widget.outgoingRequests)) {
+      setState(() {
+        _incomingRequests = List.from(widget.incomingRequests);
+        _outgoingRequests = List.from(widget.outgoingRequests);
+      });
+    }
+  }
+  
+  bool _listChanged(List<Map<String, dynamic>> oldList, List<Map<String, dynamic>> newList) {
+    if (oldList.length != newList.length) return true;
+    for (int i = 0; i < oldList.length; i++) {
+      if (oldList[i]['id'] != newList[i]['id']) return true;
+    }
+    return false;
   }
 
   @override
@@ -520,7 +768,7 @@ class _FriendRequestsDialogState extends State<_FriendRequestsDialog> with Singl
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       const Text('Входящие'),
-                      if (widget.incomingRequests.isNotEmpty)
+                      if (_incomingRequests.isNotEmpty)
                         Container(
                           margin: const EdgeInsets.only(left: 8),
                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -529,7 +777,7 @@ class _FriendRequestsDialogState extends State<_FriendRequestsDialog> with Singl
                             shape: BoxShape.circle,
                           ),
                           child: Text(
-                            '${widget.incomingRequests.length}',
+                            '${_incomingRequests.length}',
                             style: const TextStyle(
                               color: Colors.white,
                               fontSize: 12,
@@ -544,7 +792,7 @@ class _FriendRequestsDialogState extends State<_FriendRequestsDialog> with Singl
                     mainAxisSize: MainAxisSize.min,
                     children: [
                       const Text('Исходящие'),
-                      if (widget.outgoingRequests.isNotEmpty)
+                      if (_outgoingRequests.isNotEmpty)
                         Container(
                           margin: const EdgeInsets.only(left: 8),
                           padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 2),
@@ -553,7 +801,7 @@ class _FriendRequestsDialogState extends State<_FriendRequestsDialog> with Singl
                             shape: BoxShape.circle,
                           ),
                           child: Text(
-                            '${widget.outgoingRequests.length}',
+                            '${_outgoingRequests.length}',
                             style: const TextStyle(
                               color: Colors.white,
                               fontSize: 12,
@@ -570,12 +818,12 @@ class _FriendRequestsDialogState extends State<_FriendRequestsDialog> with Singl
                 controller: _tabController,
                 children: [
                   // Входящие запросы
-                  widget.incomingRequests.isEmpty
+                  _incomingRequests.isEmpty
                       ? const Center(child: Text('Нет входящих запросов'))
                       : ListView.builder(
-                          itemCount: widget.incomingRequests.length,
+                          itemCount: _incomingRequests.length,
                           itemBuilder: (context, index) {
-                            final request = widget.incomingRequests[index];
+                            final request = _incomingRequests[index];
                             return ListTile(
                               leading: CircleAvatar(
                                 child: Text(request['username'][0].toUpperCase()),
@@ -599,12 +847,12 @@ class _FriendRequestsDialogState extends State<_FriendRequestsDialog> with Singl
                           },
                         ),
                   // Исходящие запросы
-                  widget.outgoingRequests.isEmpty
+                  _outgoingRequests.isEmpty
                       ? const Center(child: Text('Нет исходящих запросов'))
                       : ListView.builder(
-                          itemCount: widget.outgoingRequests.length,
+                          itemCount: _outgoingRequests.length,
                           itemBuilder: (context, index) {
-                            final request = widget.outgoingRequests[index];
+                            final request = _outgoingRequests[index];
                             return ListTile(
                               leading: CircleAvatar(
                                 child: Text(request['username'][0].toUpperCase()),

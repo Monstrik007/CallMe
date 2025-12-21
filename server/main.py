@@ -322,6 +322,21 @@ async def add_contact(
     )
     db.add(contact)
     db.commit()
+    db.refresh(contact)
+    
+    # Send WebSocket notification to the recipient
+    notification_sent = await manager.send_to_user({
+        "type": "friend_request_received",
+        "request_id": contact.id,
+        "from_user_id": current_user.id,
+        "from_username": current_user.username,
+        "from_email": current_user.email
+    }, contact_user.id)
+    
+    if notification_sent:
+        print(f"Friend request notification sent to user {contact_user.id}")
+    else:
+        print(f"Warning: Could not send friend request notification to user {contact_user.id} (user may be offline)")
     
     return {"message": "Friend request sent successfully"}
 
@@ -359,6 +374,24 @@ async def accept_contact_request(
         db.add(reverse_contact)
     
     db.commit()
+    
+    # Get requester info for notification
+    requester = db.query(User).filter(User.id == contact_request.user_id).first()
+    
+    # Send WebSocket notification to the requester
+    notification_sent = await manager.send_to_user({
+        "type": "friend_request_accepted",
+        "from_user_id": current_user.id,
+        "from_username": current_user.username,
+        "from_email": current_user.email,
+        "contact_id": current_user.id
+    }, contact_request.user_id)
+    
+    if notification_sent:
+        print(f"Friend request accepted notification sent to user {contact_request.user_id}")
+    else:
+        print(f"Warning: Could not send friend request accepted notification to user {contact_request.user_id} (user may be offline)")
+    
     return {"message": "Friend request accepted"}
 
 @app.post("/api/contacts/reject/{request_id}")
@@ -377,8 +410,17 @@ async def reject_contact_request(
     if not contact_request:
         raise HTTPException(status_code=404, detail="Friend request not found")
     
+    requester_id = contact_request.user_id
     db.delete(contact_request)
     db.commit()
+    
+    # Send WebSocket notification to the requester
+    await manager.send_to_user({
+        "type": "friend_request_rejected",
+        "from_user_id": current_user.id,
+        "from_username": current_user.username
+    }, requester_id)
+    
     return {"message": "Friend request rejected"}
 
 @app.get("/api/contacts/requests/incoming")
@@ -445,8 +487,18 @@ async def cancel_friend_request(
     if not contact_request:
         raise HTTPException(status_code=404, detail="Friend request not found")
     
+    target_user_id = contact_request.contact_id
     db.delete(contact_request)
     db.commit()
+    
+    # Send WebSocket notification to the target user
+    await manager.send_to_user({
+        "type": "friend_request_cancelled",
+        "from_user_id": current_user.id,
+        "from_username": current_user.username,
+        "request_id": request_id
+    }, target_user_id)
+    
     return {"message": "Friend request cancelled"}
 
 @app.get("/api/contacts")
@@ -472,6 +524,49 @@ async def get_contacts(
             })
     
     return result
+
+@app.delete("/api/contacts/{contact_id}")
+async def delete_contact(
+    contact_id: int,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    # Find the contact relationship (accepted contacts only)
+    contact = db.query(Contact).filter(
+        Contact.user_id == current_user.id,
+        Contact.contact_id == contact_id,
+        Contact.is_accepted == True
+    ).first()
+    
+    if not contact:
+        raise HTTPException(status_code=404, detail="Contact not found")
+    
+    # Delete the reverse contact as well (so both users remove each other)
+    reverse_contact = db.query(Contact).filter(
+        Contact.user_id == contact_id,
+        Contact.contact_id == current_user.id,
+        Contact.is_accepted == True
+    ).first()
+    
+    db.delete(contact)
+    if reverse_contact:
+        db.delete(reverse_contact)
+    db.commit()
+    
+    # Send WebSocket notification to the other user
+    notification_sent = await manager.send_to_user({
+        "type": "contact_deleted",
+        "from_user_id": current_user.id,
+        "from_username": current_user.username,
+        "contact_id": current_user.id
+    }, contact_id)
+    
+    if notification_sent:
+        print(f"Contact deleted notification sent to user {contact_id}")
+    else:
+        print(f"Warning: Could not send contact deleted notification to user {contact_id} (user may be offline)")
+    
+    return {"message": "Contact deleted successfully"}
 
 # WebSocket endpoint for signaling
 @app.websocket("/ws/{connection_id}")

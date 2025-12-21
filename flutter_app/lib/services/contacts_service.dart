@@ -138,5 +138,23 @@ class ContactsService {
       throw Exception(error['detail'] ?? 'Failed to reject request');
     }
   }
+  
+  Future<void> deleteContact(int contactId) async {
+    final token = await _authService.getToken();
+    if (token == null) throw Exception('Not authenticated');
+    
+    final response = await http.delete(
+      Uri.parse('$baseUrl/api/contacts/$contactId'),
+      headers: {
+        'Authorization': 'Bearer $token',
+        'Content-Type': 'application/json',
+      },
+    );
+    
+    if (response.statusCode != 200) {
+      final error = jsonDecode(response.body);
+      throw Exception(error['detail'] ?? 'Failed to delete contact');
+    }
+  }
 }
 

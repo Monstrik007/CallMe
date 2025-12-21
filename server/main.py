@@ -682,6 +682,65 @@ async def websocket_endpoint(websocket: WebSocket, connection_id: str):
                     "call_id": data.get("call_id")
                 }, target_user_id)
             
+            elif message_type == "music_start":
+                # Forward music start to other participant
+                target_user_id = data.get("target_user_id")
+                await manager.send_to_user({
+                    "type": "music_start",
+                    "from_user_id": user_id,
+                    "music_url": data.get("music_url"),
+                    "music_title": data.get("music_title"),
+                    "music_thumbnail": data.get("music_thumbnail"),
+                    "call_id": data.get("call_id"),
+                    "start_time": data.get("start_time"),  # Timestamp when music started
+                    "duration": data.get("duration"),  # Duration in milliseconds
+                }, target_user_id)
+            
+            elif message_type == "music_stop":
+                # Forward music stop to other participant
+                target_user_id = data.get("target_user_id")
+                await manager.send_to_user({
+                    "type": "music_stop",
+                    "from_user_id": user_id,
+                    "call_id": data.get("call_id"),
+                }, target_user_id)
+            
+            elif message_type == "music_pause":
+                # Forward music pause/resume
+                target_user_id = data.get("target_user_id")
+                await manager.send_to_user({
+                    "type": "music_pause",
+                    "from_user_id": user_id,
+                    "is_paused": data.get("is_paused"),
+                    "position": data.get("position"),  # Current position in milliseconds
+                    "timestamp": data.get("timestamp"),  # Server timestamp when message was sent
+                    "call_id": data.get("call_id"),
+                }, target_user_id)
+            
+            elif message_type == "music_sync":
+                # Forward music position sync
+                target_user_id = data.get("target_user_id")
+                await manager.send_to_user({
+                    "type": "music_sync",
+                    "from_user_id": user_id,
+                    "position": data.get("position"),  # Current position in milliseconds
+                    "duration": data.get("duration"),  # Total duration in milliseconds
+                    "timestamp": data.get("timestamp"),  # Client timestamp when position was captured
+                    "is_playing": data.get("is_playing"),  # Is music currently playing
+                    "call_id": data.get("call_id"),
+                }, target_user_id)
+            
+            elif message_type == "music_seek":
+                # Forward music seek to other participant
+                target_user_id = data.get("target_user_id")
+                await manager.send_to_user({
+                    "type": "music_seek",
+                    "from_user_id": user_id,
+                    "call_id": data.get("call_id"),
+                    "position": data.get("position"),
+                    "timestamp": data.get("timestamp"),
+                }, target_user_id)
+            
             elif message_type == "call_rejected":
                 # Forward call rejection
                 target_user_id = data.get("target_user_id")

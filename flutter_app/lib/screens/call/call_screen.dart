@@ -5,14 +5,11 @@ import 'package:flutter/scheduler.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
 import 'package:provider/provider.dart';
 import 'package:uuid/uuid.dart';
-import 'package:just_audio/just_audio.dart';
-import 'package:file_picker/file_picker.dart';
-import 'package:http/http.dart' as http;
-import 'dart:convert';
-import 'dart:io';
 import '../../services/websocket_service.dart';
 import 'call_rejected_screen.dart';
 import 'call_ended_screen.dart';
+import 'applications/music.dart';
+import 'applications/display.dart';
 
 class CallScreen extends StatefulWidget {
   final int contactId;
@@ -53,21 +50,24 @@ class _CallScreenState extends State<CallScreen> {
   Duration _callDuration = Duration.zero;
   Timer? _callTimer;
   Alignment _localVideoAlignment = Alignment.topRight;
-  bool _isMusicPlaying = false;
-  bool _showMusicSearch = false;
-  AudioPlayer? _audioPlayer;
-  MediaStreamTrack? _musicAudioTrack;
-  String? _musicFileName;
-  String? _currentMusicTitle;
-  String? _currentMusicThumbnail;
-  String? _currentMusicUrl;
-  bool _isRemoteMusic = false; // Флаг, что музыка запущена другим участником
-  DateTime? _musicStartTime; // Время когда музыка была запущена у владельца
-  int? _musicDuration; // Полная длительность трека в миллисекундах (из API)
-  int? _realAudioDuration; // Реальная длительность аудио файла в миллисекундах (для превью это ~30 секунд)
-  Timer? _musicSyncTimer; // Таймер для периодической синхронизации
-  List<Map<String, dynamic>> _musicSearchResults = [];
-  bool _isSearchingMusic = false;
+  bool _showAppsPanel = false; // Показывать ли панель приложений (музыка и демонстрация экрана)
+  
+  // Менеджеры для приложений
+  MusicManager? _musicManager;
+  DisplayManager? _displayManager;
+  
+  // Геттеры для доступа к переменным через менеджеры (для обратной совместимости с UI)
+  bool get _isMusicPlaying => _musicManager?.isMusicPlaying ?? false;
+  bool get _showMusicSearch => _musicManager?.showMusicSearch ?? false;
+  List<Map<String, dynamic>> get _musicSearchResults => _musicManager?.musicSearchResults ?? [];
+  bool get _isSearchingMusic => _musicManager?.isSearchingMusic ?? false;
+  String? get _currentMusicTitle => _musicManager?.currentMusicTitle;
+  String? get _currentMusicThumbnail => _musicManager?.currentMusicThumbnail;
+  bool get _isScreenSharing => _displayManager?.isScreenSharing ?? false;
+  bool get _isRemoteScreenSharing => _displayManager?.isRemoteScreenSharing ?? false;
+  bool get _isRemoteMusic => _musicManager?.isRemoteMusic ?? false;
+  int? get _realAudioDuration => _musicManager?.realAudioDuration;
+  int? get _musicDuration => _musicManager?.musicDuration;
 
   @override
   void initState() {
@@ -82,6 +82,32 @@ class _CallScreenState extends State<CallScreen> {
       _wsService = Provider.of<WebSocketService>(context, listen: false);
       _initializeCall();
       _wsInitialized = true;
+    }
+  }
+  
+  // Инициализация менеджеров приложений
+  void _initializeManagers() {
+    if (_wsService != null && _callId != null && _musicManager == null) {
+      _musicManager = MusicManager(
+        wsService: _wsService,
+        callId: _callId,
+        contactId: widget.contactId,
+        context: context,
+        onStateChanged: () => setState(() {}),
+      );
+      
+      _displayManager = DisplayManager(
+        peerConnection: _peerConnection,
+        localStream: _localStream,
+        localRenderer: _localRenderer,
+        wsService: _wsService,
+        callId: _callId,
+        contactId: widget.contactId,
+        isCameraOff: _isCameraOff,
+        context: context,
+        onStateChanged: () => setState(() {}),
+        createCameraTrackIfNeeded: _createCameraTrackIfNeeded,
+      );
     }
   }
 
@@ -417,19 +443,25 @@ class _CallScreenState extends State<CallScreen> {
             }
             break;
           case 'music_start':
-            _handleMusicStart(message);
+            _musicManager?.handleMusicStart(message);
             break;
           case 'music_stop':
-            _handleMusicStop();
+            _musicManager?.handleMusicStop();
             break;
           case 'music_pause':
-            _handleMusicPause(message);
+            _musicManager?.handleMusicPause(message);
             break;
           case 'music_sync':
-            _handleMusicSync(message);
+            _musicManager?.handleMusicSync(message);
             break;
           case 'music_seek':
-            _handleMusicSeekMessage(message);
+            _musicManager?.handleMusicSeekMessage(message);
+            break;
+          case 'screen_share_start':
+            _displayManager?.handleScreenShareStart();
+            break;
+          case 'screen_share_stop':
+            _displayManager?.handleScreenShareStop(_remoteRenderer);
             break;
         }
       });
@@ -439,6 +471,9 @@ class _CallScreenState extends State<CallScreen> {
         await Future.delayed(const Duration(milliseconds: 500));
         await _createOffer();
       }
+
+      // Инициализируем менеджеры приложений после установки _callId
+      _initializeManagers();
 
       setState(() => _isCallActive = true);
     } catch (e) {
@@ -576,6 +611,8 @@ class _CallScreenState extends State<CallScreen> {
     }
 
     _isCallActive = false;
+    // Stop screen sharing if active
+    _displayManager?.dispose();
     _localStream?.dispose();
     _peerConnection?.close();
     _localRenderer.dispose();
@@ -618,9 +655,78 @@ class _CallScreenState extends State<CallScreen> {
       _isCameraOff = !_isCameraOff;
     });
     
-    _localStream!.getVideoTracks().forEach((track) {
-      track.enabled = !_isCameraOff;
-    });
+    // Получаем все видео треки из локального stream
+    final videoTracks = _localStream!.getVideoTracks();
+    
+    // Проверяем, что это трек камеры, а не экрана
+    // Трек экрана должен быть остановлен и удален после демонстрации
+    for (var track in videoTracks) {
+      // Если это трек камеры (не экрана), включаем/выключаем его
+      // Проверяем что трек не является треком экрана (он должен быть в displayManager)
+      final isScreenTrack = _displayManager?.screenStream != null && 
+          _displayManager!.screenStream!.getVideoTracks().contains(track);
+      if (!isScreenTrack) {
+        track.enabled = !_isCameraOff;
+        print('CallScreen: Camera track ${track.id} enabled: ${track.enabled}');
+      }
+    }
+    
+    // Если камера включается, но трека нет (например, после демонстрации экрана)
+    if (!_isCameraOff && videoTracks.isEmpty && _displayManager?.originalVideoTrack == null) {
+      // Создаем новый трек камеры
+      _createCameraTrackIfNeeded();
+    }
+  }
+  
+  Future<void> _createCameraTrackIfNeeded() async {
+    if (_localStream == null || _peerConnection == null) return;
+    
+    try {
+      print('CallScreen: Creating camera track as it was missing');
+      final cameraStream = await navigator.mediaDevices.getUserMedia({
+        'video': {
+          'mandatory': {
+            'minWidth': '640',
+            'minHeight': '480',
+            'minFrameRate': '15',
+          },
+          'facingMode': 'user',
+        },
+        'audio': false,
+      });
+      final cameraTrack = cameraStream.getVideoTracks().first;
+      
+      final senders = await _peerConnection!.getSenders();
+      RTCRtpSender? videoSender;
+      for (var sender in senders) {
+        if (sender.track != null && sender.track!.kind == 'video') {
+          videoSender = sender;
+          break;
+        }
+      }
+      
+      if (videoSender != null) {
+        await videoSender.replaceTrack(cameraTrack);
+      } else {
+        await _peerConnection!.addTrack(cameraTrack, _localStream!);
+      }
+      
+      _localStream!.addTrack(cameraTrack);
+      cameraTrack.enabled = true;
+      _localRenderer.srcObject = _localStream;
+      // Обновляем originalVideoTrack в displayManager если он существует
+      if (_displayManager != null) {
+        _displayManager!.originalVideoTrack = cameraTrack;
+      }
+      
+      print('CallScreen: Camera track created successfully');
+    } catch (e) {
+      print('CallScreen: Error creating camera track: $e');
+    }
+  }
+  
+  Future<void> _toggleScreenShare() async {
+    await _displayManager?.toggleScreenShare();
   }
   
   // Вспомогательная функция для дефолтной иконки музыки
@@ -648,335 +754,24 @@ class _CallScreenState extends State<CallScreen> {
   }
   
   void _toggleMusic() {
+    _musicManager?.toggleMusic();
+  }
+  
+  void _toggleAppsPanel() {
     setState(() {
-      _showMusicSearch = !_showMusicSearch;
-      if (!_showMusicSearch) {
-        _musicSearchResults.clear();
-      }
+      _showAppsPanel = !_showAppsPanel;
     });
   }
   
   // Поиск музыки через mp3go или другой сервис
   Future<void> _searchMusicOnline(String query) async {
-    if (query.isEmpty) {
-      setState(() {
-        _musicSearchResults.clear();
-      });
-      return;
-    }
-    
-    setState(() {
-      _isSearchingMusic = true;
-    });
-    
-    try {
-      // Используем бесплатный API для поиска музыки
-      // Пример: mp3go или другой сервис
-      // ВАЖНО: Это пример, нужно использовать реальный API
-      final response = await http.get(
-        Uri.parse('https://api.deezer.com/search?q=$query&limit=10'),
-        headers: {'Content-Type': 'application/json'},
-      );
-      
-      if (response.statusCode == 200) {
-        final data = jsonDecode(response.body);
-        final results = <Map<String, dynamic>>[];
-        
-        if (data['data'] != null) {
-          for (var track in data['data']) {
-            results.add({
-              'id': track['id'].toString(),
-              'title': track['title'] ?? 'Без названия',
-              'artist': track['artist']['name'] ?? 'Неизвестный исполнитель',
-              'duration': track['duration'] ?? 0,
-              'preview': track['preview'], // 30-секундный превью
-              'cover': track['album']['cover_medium'] ?? track['album']['cover'],
-            });
-          }
-        }
-        
-        setState(() {
-          _musicSearchResults = results;
-          _isSearchingMusic = false;
-        });
-      } else {
-        throw Exception('Ошибка поиска: ${response.statusCode}');
-      }
-    } catch (e) {
-      print('Error searching music: $e');
-      setState(() {
-        _isSearchingMusic = false;
-      });
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Ошибка поиска музыки: $e'),
-            duration: const Duration(seconds: 3),
-          ),
-        );
-      }
-    }
+    await _musicManager?.searchMusicOnline(query);
   }
   
   // Воспроизведение музыки из онлайн источника
   Future<void> _playOnlineMusic(Map<String, dynamic> track) async {
-    try {
-      final musicUrl = track['preview'] as String?;
-      final title = track['title'] as String? ?? 'Музыка';
-      final artist = track['artist'] as String? ?? '';
-      final thumbnail = track['cover'] as String?;
-      final duration = track['duration'] as int? ?? 0; // В секундах
-      
-      if (musicUrl == null || musicUrl.isEmpty) {
-        throw Exception('URL музыки недоступен');
-      }
-      
-      // Останавливаем предыдущую музыку если есть
-      if (_isMusicPlaying) {
-        await _stopMusic(sendSignal: true);
-      }
-      
-      // Создаем аудио плеер
-      _audioPlayer = AudioPlayer();
-      
-      // ВАЖНО: Deezer API предоставляет только 30-секундные превью файлов
-      // Но в метаданных API указывается полная длительность трека
-      // Используем длительность из API (duration в секундах), а НЕ реальную длительность файла превью
-      // Это позволит показывать полную длительность трека в UI, хотя файл остановится на 30 секундах
-      if (duration > 0) {
-        _musicDuration = duration * 1000; // Используем полную длительность из API (в миллисекундах)
-      } else {
-        // Fallback: если длительность не указана, используем реальную длительность файла
-        _musicDuration = 30000; // 30 секунд по умолчанию для превью
-      }
-      
-      // Сохраняем время старта ПЕРЕД началом воспроизведения
-      _musicStartTime = DateTime.now();
-      
-      // ОТПРАВЛЯЕМ СООБЩЕНИЕ СРАЗУ, ДО загрузки и воспроизведения
-      // Это важно, чтобы второй участник получил информацию о музыке как можно раньше
-      if (_wsService != null && _callId != null) {
-        _wsService!.sendMessage({
-          'type': 'music_start',
-          'target_user_id': widget.contactId,
-          'call_id': _callId,
-          'music_url': musicUrl,
-          'music_title': '$artist - $title',
-          'music_thumbnail': thumbnail,
-          'start_time': _musicStartTime!.millisecondsSinceEpoch,
-          'duration': _musicDuration,
-        });
-        print('Music start message sent to ${widget.contactId} at ${_musicStartTime!.millisecondsSinceEpoch}, duration: $_musicDuration ms');
-      }
-      
-      // Загружаем музыку
-      await _audioPlayer!.setUrl(musicUrl);
-      await _audioPlayer!.setLoopMode(LoopMode.off);
-      
-      // Получаем реальную длительность аудио файла (для превью это будет ~30 секунд)
-      // Ждем немного, чтобы аудио загрузилось и длительность была доступна
-      await Future.delayed(const Duration(milliseconds: 500));
-      final realAudioDuration = _audioPlayer!.duration;
-      _realAudioDuration = realAudioDuration?.inMilliseconds ?? 30000; // По умолчанию 30 секунд для превью
-      print('Real audio file duration: $_realAudioDuration ms, Full track duration: $_musicDuration ms');
-      
-      setState(() {
-        _showMusicSearch = false;
-        _isRemoteMusic = false; // Мы сами запустили музыку
-        _currentMusicTitle = '$artist - $title';
-        _currentMusicThumbnail = thumbnail;
-        _currentMusicUrl = musicUrl;
-        _isMusicPlaying = true;
-      });
-      
-      // Начинаем воспроизведение
-      await _audioPlayer!.play();
-      
-      // Запускаем таймер синхронизации (каждые 500мс)
-      _startMusicSyncTimer();
-      
-      print('Online music started at ${_musicStartTime!.millisecondsSinceEpoch}, duration: $_musicDuration ms');
-      
-      print('Online music started at ${_musicStartTime!.millisecondsSinceEpoch}, duration: $_musicDuration ms');
-      
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Воспроизведение: $artist - $title'),
-            duration: const Duration(seconds: 2),
-          ),
-        );
-      }
-    } catch (e) {
-      print('Error playing online music: $e');
-      setState(() {
-        _isMusicPlaying = false;
-        _currentMusicTitle = null;
-        _currentMusicThumbnail = null;
-        _currentMusicUrl = null;
-      });
-      _stopMusicSyncTimer();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Ошибка воспроизведения: $e'),
-            duration: const Duration(seconds: 3),
-          ),
-        );
-      }
-    }
+    await _musicManager?.playOnlineMusic(track);
   }
-  
-  // Запуск таймера синхронизации позиции музыки
-  StreamSubscription<Duration>? _positionSubscription;
-  
-  void _startMusicSyncTimer() {
-    _stopMusicSyncTimer(); // Останавливаем предыдущий таймер если есть
-    
-    _musicSyncTimer = Timer.periodic(const Duration(milliseconds: 500), (timer) async {
-      if (!_isMusicPlaying || _isRemoteMusic || _audioPlayer == null || _musicStartTime == null) {
-        return;
-      }
-      
-      // Отправляем текущую позицию
-      try {
-        final position = await _audioPlayer!.position;
-        final positionMs = position.inMilliseconds;
-        
-        // Проверяем, не достиг ли трек реального конца (для превью это ~30 секунд)
-        if (_realAudioDuration != null && positionMs >= _realAudioDuration! - 500) {
-          // Трек достиг реального конца, останавливаем воспроизведение
-          print('Track reached real end at ${positionMs}ms (real duration: $_realAudioDuration ms)');
-          await _audioPlayer!.pause();
-          if (mounted) {
-            setState(() {
-              _isMusicPlaying = false;
-            });
-          }
-          // Отправляем сигнал об остановке
-          if (_wsService != null && _callId != null) {
-            _wsService!.sendMessage({
-              'type': 'music_stop',
-              'target_user_id': widget.contactId,
-              'call_id': _callId,
-            });
-          }
-          _stopMusicSyncTimer();
-          return;
-        }
-        
-        if (_wsService != null && _callId != null && _audioPlayer != null) {
-          final isPlaying = _audioPlayer!.playing;
-          _wsService!.sendMessage({
-            'type': 'music_sync',
-            'target_user_id': widget.contactId,
-            'call_id': _callId,
-            'position': positionMs,
-            'duration': _musicDuration ?? 0,
-            'timestamp': DateTime.now().millisecondsSinceEpoch,
-            'is_playing': isPlaying,
-          });
-        }
-      } catch (e) {
-        print('Error getting position: $e');
-      }
-    });
-  }
-  
-  // Остановка таймера синхронизации
-  void _stopMusicSyncTimer() {
-    _musicSyncTimer?.cancel();
-    _musicSyncTimer = null;
-  }
-  
-  // УДАЛЕНО: Локальные файлы не могут передаваться по сети
-  @Deprecated('Локальные файлы не синхронизируются между участниками')
-  Future<void> _selectAndPlayMusicFile() async {
-    try {
-      FilePickerResult? result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['mp3', 'wav', 'm4a', 'aac', 'ogg', 'flac', 'mp4'],
-        withData: false,
-        allowMultiple: false,
-      );
-
-      if (result != null && result.files.single.path != null) {
-        final filePath = result.files.single.path!;
-        final fileName = result.files.single.name;
-        
-        // Останавливаем предыдущую музыку если есть
-        if (_isMusicPlaying) {
-          await _stopMusic();
-        }
-        
-        setState(() {
-          _showMusicSearch = false;
-          _currentMusicTitle = fileName;
-          _currentMusicThumbnail = null;
-          _musicFileName = fileName;
-          _isMusicPlaying = true;
-        });
-
-        // Создаем аудио плеер
-        _audioPlayer = AudioPlayer();
-        
-        // Воспроизводим файл
-        await _playLocalMusicFile(filePath, fileName);
-        
-        if (mounted) {
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              content: Text('Воспроизведение: $fileName'),
-              duration: const Duration(seconds: 2),
-            ),
-          );
-        }
-      }
-    } catch (e) {
-      print('Error selecting music file: $e');
-      setState(() {
-        _isMusicPlaying = false;
-        _currentMusicTitle = null;
-        _musicFileName = null;
-      });
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Ошибка выбора файла: $e'),
-            duration: const Duration(seconds: 3),
-          ),
-        );
-      }
-    }
-  }
-  
-  Future<void> _playLocalMusicFile(String filePath, String fileName) async {
-    try {
-      print('Playing local file: $filePath');
-      
-      // Используем File для локальных файлов
-      final file = File(filePath);
-      if (!await file.exists()) {
-        throw Exception('Файл не найден: $filePath');
-      }
-      
-      // Воспроизводим локальный файл
-      await _audioPlayer!.setFilePath(filePath);
-      await _audioPlayer!.setLoopMode(LoopMode.off);
-      await _audioPlayer!.play();
-      
-      print('Local music file started playing successfully');
-      
-    } catch (e, stackTrace) {
-      print('Error playing local music file: $e');
-      print('Stack trace: $stackTrace');
-      rethrow;
-    }
-  }
-  
-  
-  
-  
   
   Future<void> _renegotiate() async {
     try {
@@ -999,305 +794,17 @@ class _CallScreenState extends State<CallScreen> {
     }
   }
   
-  Future<void> _stopMusic({bool sendSignal = true}) async {
-    try {
-      // Останавливаем таймер синхронизации
-      _stopMusicSyncTimer();
-      
-      await _audioPlayer?.stop();
-      await _audioPlayer?.dispose();
-      _audioPlayer = null;
-      
-      if (_musicAudioTrack != null && _localStream != null) {
-        _localStream!.removeTrack(_musicAudioTrack!);
-        _musicAudioTrack!.stop();
-        _musicAudioTrack = null;
-      }
-      
-      setState(() {
-        _isMusicPlaying = false;
-        _currentMusicTitle = null;
-        _currentMusicThumbnail = null;
-        _musicFileName = null;
-        _currentMusicUrl = null;
-        _isRemoteMusic = false;
-        _musicStartTime = null;
-        _musicDuration = null;
-        _realAudioDuration = null;
-      });
-      
-      // Отправляем сигнал другому участнику, если мы сами остановили музыку
-      if (sendSignal && !_isRemoteMusic && _wsService != null && _callId != null) {
-        _wsService!.sendMessage({
-          'type': 'music_stop',
-          'target_user_id': widget.contactId,
-          'call_id': _callId,
-        });
-      }
-    } catch (e) {
-      print('Error stopping music: $e');
-    }
-  }
-  
-  // Обработка получения сигнала о начале музыки от другого участника
-  Future<void> _handleMusicStart(Map<String, dynamic> message) async {
-    try {
-      final musicUrl = message['music_url'] as String?;
-      final musicTitle = message['music_title'] as String? ?? 'Музыка';
-      final musicThumbnail = message['music_thumbnail'] as String?;
-      final startTime = message['start_time'] as int?; // Timestamp в миллисекундах когда музыка началась у владельца
-      final duration = message['duration'] as int?; // Длительность трека в миллисекундах
-      
-      if (musicUrl == null) {
-        print('Music start message missing URL');
-        return;
-      }
-      
-      print('Received music_start: $musicTitle, start_time: $startTime, duration: $duration');
-      
-      // Останавливаем текущую музыку если есть
-      if (_isMusicPlaying) {
-        await _stopMusic(sendSignal: false);
-      }
-      
-      // Сохраняем время старта и длительность СРАЗУ
-      if (startTime != null) {
-        _musicStartTime = DateTime.fromMillisecondsSinceEpoch(startTime);
-      }
-      if (duration != null) {
-        _musicDuration = duration;
-      }
-      
-      // ОБНОВЛЯЕМ UI СРАЗУ, ДО загрузки аудио, чтобы плеер появился у второго участника немедленно
-      if (mounted) {
-        setState(() {
-          _isRemoteMusic = true;
-          _currentMusicTitle = musicTitle;
-          _currentMusicThumbnail = musicThumbnail;
-          _currentMusicUrl = musicUrl;
-          _isMusicPlaying = true;
-        });
-      }
-      
-      // Создаем новый плеер
-      _audioPlayer = AudioPlayer();
-      
-      // Загружаем музыку
-      await _audioPlayer!.setUrl(musicUrl);
-      await _audioPlayer!.setLoopMode(LoopMode.off);
-      
-      // Получаем реальную длительность аудио файла (для превью это будет ~30 секунд)
-      // Ждем немного, чтобы аудио загрузилось и длительность была доступна
-      await Future.delayed(const Duration(milliseconds: 500));
-      final realAudioDuration = _audioPlayer!.duration;
-      _realAudioDuration = realAudioDuration?.inMilliseconds ?? 30000; // По умолчанию 30 секунд для превью
-      print('Remote: Real audio file duration: $_realAudioDuration ms, Full track duration: $_musicDuration ms');
-      
-      // Синхронизация: вычисляем на сколько отстаем от владельца
-      if (startTime != null && _musicStartTime != null) {
-        final now = DateTime.now();
-        final elapsedSinceStart = now.difference(_musicStartTime!).inMilliseconds;
-        
-        // Учитываем задержку сети (примерно 50-200мс)
-        final networkDelay = 100; // Примерная задержка
-        final targetPosition = elapsedSinceStart - networkDelay;
-        
-        if (targetPosition > 0 && targetPosition < (_musicDuration ?? 300000)) {
-          // Пропускаем к нужной позиции
-          print('Syncing to position: $targetPosition ms (elapsed: $elapsedSinceStart ms, delay: $networkDelay ms)');
-          await _audioPlayer!.seek(Duration(milliseconds: targetPosition));
-        }
-      }
-      
-      // Начинаем воспроизведение
-      await _audioPlayer!.play();
-      
-      print('Remote music started successfully, synced to owner');
-      
-      print('Remote music started successfully, synced');
-      
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('${message['from_user_id'] == widget.contactId ? widget.contactUsername : 'Собеседник'} включил(а): $musicTitle'),
-            duration: const Duration(seconds: 2),
-          ),
-        );
-      }
-    } catch (e) {
-      print('Error handling music start: $e');
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text('Ошибка воспроизведения музыки: $e'),
-            duration: const Duration(seconds: 3),
-          ),
-        );
-      }
-    }
-  }
-  
-  // Обработка остановки музыки от другого участника
-  void _handleMusicStop() {
-    _stopMusic(sendSignal: false);
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Музыка остановлена'),
-          duration: Duration(seconds: 2),
-        ),
-      );
-    }
-  }
-  
-  // Обработка паузы/возобновления музыки
-  Future<void> _handleMusicPause(Map<String, dynamic> message) async {
-    try {
-      final isPaused = message['is_paused'] as bool? ?? false;
-      final position = message['position'] as int?; // Позиция в миллисекундах
-      final timestamp = message['timestamp'] as int?; // Время когда была отправлена пауза
-      
-      if (_audioPlayer == null) return; // Убрали проверку _isRemoteMusic, чтобы любой участник мог управлять
-      
-      // Используем реальную длительность для ограничения позиции
-      final realDurationMs = _realAudioDuration ?? _musicDuration ?? 300000;
-      
-      if (isPaused) {
-        // Синхронизируем позицию перед паузой
-        if (position != null && timestamp != null) {
-          final now = DateTime.now().millisecondsSinceEpoch;
-          final delay = now - timestamp;
-          final targetPosition = (position + delay).clamp(0, realDurationMs);
-          await _audioPlayer!.seek(Duration(milliseconds: targetPosition));
-        }
-        await _audioPlayer!.pause();
-        print('Music paused at position: $position');
-      } else {
-        // Возобновление: синхронизируем позицию
-        if (position != null && timestamp != null) {
-          final now = DateTime.now().millisecondsSinceEpoch;
-          final delay = now - timestamp;
-          final targetPosition = (position + delay).clamp(0, realDurationMs);
-          await _audioPlayer!.seek(Duration(milliseconds: targetPosition));
-        }
-        // Проверяем, не достигли ли мы реального конца
-        final currentPosition = await _audioPlayer!.position;
-        if (currentPosition.inMilliseconds < realDurationMs - 100) {
-          await _audioPlayer!.play();
-          print('Music resumed at position: $position');
-        } else {
-          // Трек уже достиг конца, не возобновляем
-          print('Cannot resume: track reached end at ${currentPosition.inMilliseconds}ms');
-        }
-      }
-    } catch (e) {
-      print('Error handling music pause: $e');
-    }
-  }
-  
-  // Обработка синхронизации позиции
-  Future<void> _handleMusicSync(Map<String, dynamic> message) async {
-    try {
-      if (!_isRemoteMusic || _audioPlayer == null || _musicStartTime == null) return;
-      
-      final ownerPosition = message['position'] as int?; // Позиция владельца
-      final ownerTimestamp = message['timestamp'] as int?; // Когда была захвачена позиция
-      final isOwnerPlaying = message['is_playing'] as bool? ?? true;
-      
-      if (ownerPosition == null || ownerTimestamp == null) return;
-      
-      // Получаем нашу текущую позицию
-      final ourPosition = await _audioPlayer!.position;
-      final ourPositionMs = ourPosition.inMilliseconds;
-      final ourIsPlaying = _audioPlayer!.playing;
-      
-      // Проверяем, не достиг ли трек реального конца (для превью это ~30 секунд)
-      final realDurationMs = _realAudioDuration ?? 30000;
-      if (ourPositionMs >= realDurationMs - 100) {
-        // Трек достиг реального конца, останавливаем
-        await _audioPlayer!.pause();
-        if (mounted) {
-          setState(() {
-            _isMusicPlaying = false;
-          });
-        }
-        return;
-      }
-      
-      // Вычисляем реальную позицию владельца с учетом задержки сети
-      final now = DateTime.now().millisecondsSinceEpoch;
-      final networkDelay = (now - ownerTimestamp) ~/ 2; // Примерная задержка туда-обратно
-      final realOwnerPosition = (ownerPosition + networkDelay).clamp(0, realDurationMs);
-      
-      // Если разница больше 200мс, синхронизируем (но не дальше реального конца)
-      final diff = (ourPositionMs - realOwnerPosition).abs();
-      if (diff > 200 && realOwnerPosition < realDurationMs) {
-        print('Sync needed: our=$ourPositionMs ms, owner=$realOwnerPosition ms, diff=$diff ms');
-        await _audioPlayer!.seek(Duration(milliseconds: realOwnerPosition));
-        
-        // Синхронизируем состояние воспроизведения (только если еще не достигли конца)
-        if (realOwnerPosition < realDurationMs - 500) {
-          if (isOwnerPlaying && !ourIsPlaying) {
-            await _audioPlayer!.play();
-          } else if (!isOwnerPlaying && ourIsPlaying) {
-            await _audioPlayer!.pause();
-          }
-        }
-      }
-    } catch (e) {
-      print('Error handling music sync: $e');
-    }
-  }
-  
   // Обработка изменения позиции (перемотки) - вызывается когда пользователь перематывает
   Future<void> _handleMusicSeek(int positionMs) async {
-    try {
-      if (_audioPlayer == null) return;
-      
-      // Ограничиваем позицию реальной длительностью файла
-      final realDurationMs = _realAudioDuration ?? _musicDuration ?? 300000;
-      final clampedPosition = positionMs.clamp(0, realDurationMs);
-      
-      await _audioPlayer!.seek(Duration(milliseconds: clampedPosition));
-      
-      // Отправляем команду другому участнику
-      if (_wsService != null && _callId != null) {
-        _wsService!.sendMessage({
-          'type': 'music_seek',
-          'target_user_id': widget.contactId,
-          'call_id': _callId,
-          'position': clampedPosition,
-          'timestamp': DateTime.now().millisecondsSinceEpoch,
-        });
-      }
-    } catch (e) {
-      print('Error seeking music: $e');
-    }
-  }
-  
-  // Обработка получения команды перемотки от другого участника
-  Future<void> _handleMusicSeekMessage(Map<String, dynamic> message) async {
-    try {
-      final position = message['position'] as int?;
-      if (position == null || _audioPlayer == null) return;
-      
-      // Ограничиваем позицию реальной длительностью файла
-      final realDurationMs = _realAudioDuration ?? _musicDuration ?? 300000;
-      await _audioPlayer!.seek(Duration(milliseconds: position.clamp(0, realDurationMs)));
-    } catch (e) {
-      print('Error handling music seek message: $e');
-    }
+    await _musicManager?.handleMusicSeek(positionMs);
   }
 
   @override
   void dispose() {
     _callTimer?.cancel();
-    _musicSyncTimer?.cancel(); // Останавливаем таймер синхронизации
-    _positionSubscription?.cancel(); // Останавливаем подписку на позицию
     _messageSubscription?.cancel();
-    _audioPlayer?.stop();
-    _audioPlayer?.dispose();
-    _musicAudioTrack?.stop();
+    _musicManager?.dispose();
+    _displayManager?.dispose();
     _localStream?.dispose();
     _peerConnection?.close();
     _localRenderer.dispose();
@@ -1418,9 +925,8 @@ class _CallScreenState extends State<CallScreen> {
                                                   size: 22,
                                                 ),
                                                 onPressed: () {
-                                                  setState(() {
-                                                    _musicSearchResults.clear();
-                                                  });
+                                                  _musicManager?.musicSearchResults.clear();
+                                                  setState(() {});
                                                 },
                                               ),
                                         filled: false,
@@ -1435,9 +941,8 @@ class _CallScreenState extends State<CallScreen> {
                                         if (value.isNotEmpty && value.length > 2) {
                                           _searchMusicOnline(value);
                                         } else if (value.isEmpty) {
-                                          setState(() {
-                                            _musicSearchResults.clear();
-                                          });
+                                          _musicManager?.musicSearchResults.clear();
+                                          setState(() {});
                                         }
                                       },
                                     ),
@@ -1782,14 +1287,14 @@ class _CallScreenState extends State<CallScreen> {
                                         ),
                                         const SizedBox(height: 8),
                                         StreamBuilder<Duration>(
-                                          stream: _audioPlayer?.positionStream,
+                                          stream: _musicManager?.audioPlayer?.positionStream,
                                           builder: (context, snapshot) {
                                             final position = snapshot.data ?? Duration.zero;
                                             final positionMs = position.inMilliseconds;
                                             
                                             // Используем реальную длительность аудио файла для прогресс-бара
                                             // (для превью это ~30 секунд), но показываем полную длительность из API в UI
-                                            final realDurationMs = _realAudioDuration ?? (_audioPlayer?.duration?.inMilliseconds ?? 0);
+                                            final realDurationMs = _realAudioDuration ?? (_musicManager?.audioPlayer?.duration?.inMilliseconds ?? 0);
                                             final fullDurationMs = _musicDuration ?? realDurationMs;
                                             
                                             // Для прогресс-бара используем реальную длительность файла
@@ -1812,15 +1317,11 @@ class _CallScreenState extends State<CallScreen> {
                                                 : 0.0;
                                             
                                             // Если трек достиг реального конца, останавливаем автоматически
-                                            if (realDurationMs > 0 && positionMs >= realDurationMs - 100 && _audioPlayer?.playing == true) {
+                                            if (realDurationMs > 0 && positionMs >= realDurationMs - 100 && _musicManager?.audioPlayer?.playing == true) {
                                               // Трек достиг реального конца превью, останавливаем
                                               Future.microtask(() async {
-                                                await _audioPlayer?.pause();
-                                                if (mounted) {
-                                                  setState(() {
-                                                    _isMusicPlaying = false;
-                                                  });
-                                                }
+                                                await _musicManager?.audioPlayer?.pause();
+                                                await _musicManager?.stopMusic(sendSignal: true);
                                               });
                                             }
                                             
@@ -1851,7 +1352,7 @@ class _CallScreenState extends State<CallScreen> {
                                                         child: Slider(
                                                           value: progress.clamp(0.0, 1.0),
                                                           onChanged: (value) async {
-                                                            if (_audioPlayer == null || progressDuration == Duration.zero) return;
+                                                            if (_musicManager?.audioPlayer == null || progressDuration == Duration.zero) return;
                                                             // Используем реальную длительность файла для перемотки (нельзя перемотать дальше реального конца)
                                                             final realDurationMs = _realAudioDuration ?? progressDuration.inMilliseconds;
                                                             final seekPosition = (value * realDurationMs).round().clamp(0, realDurationMs);
@@ -1881,7 +1382,7 @@ class _CallScreenState extends State<CallScreen> {
                                   const SizedBox(width: 12),
                                   // Control buttons with liquid glass effect
                                   StreamBuilder<bool>(
-                                    stream: _audioPlayer?.playingStream,
+                                    stream: _musicManager?.audioPlayer?.playingStream,
                                     builder: (context, snapshot) {
                                       final isPlaying = snapshot.data ?? false;
                                       return Row(
@@ -1892,39 +1393,7 @@ class _CallScreenState extends State<CallScreen> {
                                             color: Colors.transparent,
                                             child: InkWell(
                                               onTap: () async {
-                                                if (_audioPlayer == null) return;
-                                                
-                                                final timestamp = DateTime.now().millisecondsSinceEpoch;
-                                                
-                                                if (isPlaying) {
-                                                  final position = await _audioPlayer!.position;
-                                                  await _audioPlayer!.pause();
-                                                  // Отправляем сигнал о паузе (и владелец, и слушатель могут управлять)
-                                                  if (_wsService != null && _callId != null) {
-                                                    _wsService!.sendMessage({
-                                                      'type': 'music_pause',
-                                                      'target_user_id': widget.contactId,
-                                                      'call_id': _callId,
-                                                      'is_paused': true,
-                                                      'position': position.inMilliseconds,
-                                                      'timestamp': timestamp,
-                                                    });
-                                                  }
-                                                } else {
-                                                  final position = await _audioPlayer!.position;
-                                                  await _audioPlayer!.play();
-                                                  // Отправляем сигнал о возобновлении (и владелец, и слушатель могут управлять)
-                                                  if (_wsService != null && _callId != null) {
-                                                    _wsService!.sendMessage({
-                                                      'type': 'music_pause',
-                                                      'target_user_id': widget.contactId,
-                                                      'call_id': _callId,
-                                                      'is_paused': false,
-                                                      'position': position.inMilliseconds,
-                                                      'timestamp': timestamp,
-                                                    });
-                                                  }
-                                                }
+                                                await _musicManager?.togglePlayPause();
                                               },
                                               borderRadius: BorderRadius.circular(16),
                                               child: Container(
@@ -1972,7 +1441,7 @@ class _CallScreenState extends State<CallScreen> {
                                           Material(
                                             color: Colors.transparent,
                                             child: InkWell(
-                                              onTap: () => _stopMusic(sendSignal: true),
+                                              onTap: () => _musicManager?.stopMusic(sendSignal: true),
                                               borderRadius: BorderRadius.circular(16),
                                               child: Container(
                                                 width: 44,
@@ -2021,7 +1490,11 @@ class _CallScreenState extends State<CallScreen> {
                       ? RTCVideoView(
                           _remoteRenderer,
                           mirror: false,
-                          objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                          // When remote screen sharing is active, use Contain to show full screen without cropping
+                          // When camera is off and screen sharing is active, also use Contain for better viewing
+                          objectFit: _isRemoteScreenSharing 
+                              ? RTCVideoViewObjectFit.RTCVideoViewObjectFitContain
+                              : RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
                         )
                       : Container(
                           color: Colors.grey[900],
@@ -2056,8 +1529,9 @@ class _CallScreenState extends State<CallScreen> {
                             ),
                           ),
                         ),
-                  // Local video (small overlay) - show only when camera is on, draggable with snapping
-                  if (_localStream != null && !_isCameraOff)
+                  // Local video (small overlay) - show only when camera is on and remote screen sharing is not active, draggable with snapping
+                  // When remote screen sharing is active, hide local video to prioritize the screen
+                  if (_localStream != null && !_isCameraOff && !_isRemoteScreenSharing)
                     LayoutBuilder(
                       builder: (context, constraints) {
                         return AnimatedAlign(
@@ -2153,111 +1627,179 @@ class _CallScreenState extends State<CallScreen> {
                       ),
                     ),
                   if (_callStartTime != null) const SizedBox(height: 12),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      // Microphone toggle
-                      FloatingActionButton(
-                        heroTag: 'mic_toggle',
-                        onPressed: _toggleMicrophone,
-                        backgroundColor: _isMicMuted ? Colors.red : Colors.grey[800],
-                        child: Icon(_isMicMuted ? Icons.mic_off : Icons.mic),
-                      ),
-                      // Camera toggle
-                      FloatingActionButton(
-                        heroTag: 'camera_toggle',
-                        onPressed: _toggleCamera,
-                        backgroundColor: _isCameraOff ? Colors.red : Colors.grey[800],
-                        child: Icon(_isCameraOff ? Icons.videocam_off : Icons.videocam),
-                      ),
-                      // Music toggle with Liquid Glass effect
-                      TweenAnimationBuilder<double>(
-                        tween: Tween(
-                          begin: 0.0,
-                          end: (_isMusicPlaying || _showMusicSearch) ? 1.0 : 0.0,
-                        ),
-                        duration: const Duration(milliseconds: 400),
-                        curve: Curves.easeOutCubic,
-                        builder: (context, value, child) {
-                          return Transform.scale(
-                            scale: 0.9 + (value * 0.1),
-                            child: Container(
-                              width: 64,
-                              height: 64,
-                              decoration: BoxDecoration(
-                                shape: BoxShape.circle,
-                                gradient: LinearGradient(
-                                  begin: Alignment.topLeft,
-                                  end: Alignment.bottomRight,
-                                  colors: (_isMusicPlaying || _showMusicSearch)
-                                      ? [
-                                          Colors.purple.withOpacity(0.8),
-                                          Colors.blue.withOpacity(0.8),
-                                          Colors.purple.withOpacity(0.6),
-                                        ]
-                                      : [
-                                          Colors.white.withOpacity(0.2),
-                                          Colors.white.withOpacity(0.1),
-                                        ],
-                                ),
-                                border: Border.all(
-                                  color: Colors.white.withOpacity(0.3 + (value * 0.2)),
-                                  width: 2,
-                                ),
-                                boxShadow: [
-                                  BoxShadow(
-                                    color: (_isMusicPlaying || _showMusicSearch)
-                                        ? Colors.purple.withOpacity(0.5 + (value * 0.3))
-                                        : Colors.black.withOpacity(0.3),
-                                    blurRadius: 20 + (value * 15),
-                                    spreadRadius: -5,
-                                    offset: const Offset(0, 8),
+                  Builder(
+                    builder: (context) {
+                      final screenWidth = MediaQuery.of(context).size.width;
+                      final buttonSize = 56.0;
+                      final spacing = 16.0; // Расстояние между кнопками
+                      final totalButtonsWhenClosed = 4.0;
+                      final totalButtonsWhenOpen = 6.0; // 4 основные + 2 новые
+                      
+                      // Вычисляем позиции для закрытого состояния (spaceEvenly)
+                      final gapClosed = (screenWidth - totalButtonsWhenClosed * buttonSize) / (totalButtonsWhenClosed + 1);
+                      
+                      // Вычисляем позиции для открытого состояния (spaceEvenly)
+                      final gapOpen = (screenWidth - totalButtonsWhenOpen * buttonSize) / (totalButtonsWhenOpen + 1);
+                      
+                      // Анимация прогресса
+                      final progress = _showAppsPanel ? 1.0 : 0.0;
+                      
+                      // Функция для создания кнопки
+                      Widget buildAppButton({
+                        required IconData icon,
+                        required VoidCallback onTap,
+                        required int index, // Индекс кнопки (0-3 для основных, 4-5 для новых)
+                        Color? backgroundColor,
+                      }) {
+                        final isNewButton = index >= 4;
+                        final baseIndex = isNewButton ? index - 4 : index;
+                        
+                        // Позиция в закрытом состоянии
+                        final leftClosed = gapClosed * (baseIndex + 1) + buttonSize * baseIndex;
+                        // Позиция в открытом состоянии
+                        final leftOpen = gapOpen * (index + 1) + buttonSize * index;
+                        
+                        // Для новых кнопок: начинаем справа за экраном
+                        final startLeft = isNewButton ? screenWidth : leftClosed;
+                        final endLeft = isNewButton ? leftOpen : leftOpen;
+                        
+                        return TweenAnimationBuilder<double>(
+                          key: ValueKey('button_$index'),
+                          tween: Tween(begin: 0.0, end: progress),
+                          duration: const Duration(milliseconds: 500),
+                          curve: Curves.easeOutCubic,
+                          builder: (context, animProgress, child) {
+                            final currentLeft = startLeft + (endLeft - startLeft) * animProgress;
+                            final opacity = isNewButton ? animProgress : 1.0;
+                            final scale = isNewButton ? 0.0 + animProgress * 1.0 : 1.0;
+                            
+                            if (isNewButton && animProgress < 0.01) {
+                              return const SizedBox.shrink();
+                            }
+                            
+                            return Positioned(
+                              bottom: 0,
+                              left: currentLeft,
+                              child: IgnorePointer(
+                                ignoring: isNewButton && animProgress < 0.5,
+                                child: Opacity(
+                                  opacity: opacity,
+                                  child: Transform.scale(
+                                    scale: scale,
+                                    child: isNewButton
+                                        ? ClipRRect(
+                                            borderRadius: BorderRadius.circular(28),
+                                            child: BackdropFilter(
+                                              filter: ImageFilter.blur(sigmaX: 25, sigmaY: 25),
+                                              child: Material(
+                                                color: Colors.transparent,
+                                                child: InkWell(
+                                                  onTap: onTap,
+                                                  borderRadius: BorderRadius.circular(28),
+                                                  child: Container(
+                                                    width: buttonSize,
+                                                    height: buttonSize,
+                                                    decoration: BoxDecoration(
+                                                      borderRadius: BorderRadius.circular(28),
+                                                      border: Border.all(
+                                                        color: Colors.white.withOpacity(0.3),
+                                                        width: 1.5,
+                                                      ),
+                                                      gradient: LinearGradient(
+                                                        begin: Alignment.topLeft,
+                                                        end: Alignment.bottomRight,
+                                                        colors: [
+                                                          Colors.white.withOpacity(0.3),
+                                                          Colors.white.withOpacity(0.15),
+                                                        ],
+                                                      ),
+                                                      boxShadow: [
+                                                        BoxShadow(
+                                                          color: Colors.black.withOpacity(0.3),
+                                                          blurRadius: 40,
+                                                          spreadRadius: -8,
+                                                          offset: const Offset(0, 15),
+                                                        ),
+                                                      ],
+                                                    ),
+                                                    child: Icon(
+                                                      icon,
+                                                      color: Colors.white,
+                                                      size: 28,
+                                                    ),
+                                                  ),
+                                                ),
+                                              ),
+                                            ),
+                                          )
+                                        : FloatingActionButton(
+                                            heroTag: 'button_$index',
+                                            onPressed: onTap,
+                                            backgroundColor: backgroundColor ?? Colors.grey[800],
+                                            child: Icon(icon),
+                                          ),
                                   ),
-                                  BoxShadow(
-                                    color: (_isMusicPlaying || _showMusicSearch)
-                                        ? Colors.blue.withOpacity(0.4)
-                                        : Colors.transparent,
-                                    blurRadius: 15,
-                                    spreadRadius: -3,
-                                    offset: const Offset(0, 4),
-                                  ),
-                                ],
+                                ),
                               ),
-                              child: ClipRRect(
-                                borderRadius: BorderRadius.circular(32),
-                                child: BackdropFilter(
-                                  filter: ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-                                  child: Material(
-                                    color: Colors.transparent,
-                                    child: InkWell(
-                                      onTap: _toggleMusic,
-                                      borderRadius: BorderRadius.circular(32),
-                                      child: Container(
-                                        alignment: Alignment.center,
-                                        child: Icon(
-                                          _isMusicPlaying
-                                              ? Icons.music_note_rounded
-                                              : Icons.music_off_rounded,
-                                          color: Colors.white,
-                                          size: 28,
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
+                            );
+                          },
+                        );
+                      }
+                      
+                      return SizedBox(
+                        width: screenWidth,
+                        height: buttonSize,
+                        child: Stack(
+                          clipBehavior: Clip.none,
+                          children: [
+                            // Microphone toggle
+                            buildAppButton(
+                              icon: _isMicMuted ? Icons.mic_off : Icons.mic,
+                              onTap: _toggleMicrophone,
+                              index: 0,
+                              backgroundColor: _isMicMuted ? Colors.red : Colors.grey[800],
                             ),
-                          );
-                        },
-                      ),
-                      // End call
-                      FloatingActionButton(
-                        heroTag: 'end_call',
-                        onPressed: _endCall,
-                        backgroundColor: Colors.red,
-                        child: const Icon(Icons.call_end),
-                      ),
-                    ],
+                            // Camera toggle
+                            buildAppButton(
+                              icon: _isCameraOff ? Icons.videocam_off : Icons.videocam,
+                              onTap: _toggleCamera,
+                              index: 1,
+                              backgroundColor: _isCameraOff ? Colors.red : Colors.grey[800],
+                            ),
+                            // End call
+                            buildAppButton(
+                              icon: Icons.call_end,
+                              onTap: _endCall,
+                              index: 2,
+                              backgroundColor: Colors.red,
+                            ),
+                            // Apps button
+                            buildAppButton(
+                              icon: _showAppsPanel ? Icons.apps : Icons.grid_view_rounded,
+                              onTap: _toggleAppsPanel,
+                              index: 3,
+                              backgroundColor: _showAppsPanel ? Colors.indigo : Colors.grey[800],
+                            ),
+                            // Кнопка Музыка (новая)
+                            buildAppButton(
+                              icon: (_musicManager?.isMusicPlaying ?? false)
+                                  ? Icons.music_note_rounded
+                                  : Icons.music_off_rounded,
+                              onTap: _toggleMusic,
+                              index: 4,
+                            ),
+                            // Кнопка Демонстрация экрана (новая)
+                            buildAppButton(
+                              icon: (_displayManager?.isScreenSharing ?? false)
+                                  ? Icons.stop_screen_share
+                                  : Icons.screen_share,
+                              onTap: _toggleScreenShare,
+                              index: 5,
+                            ),
+                          ],
+                        ),
+                      );
+                    },
                   ),
                 ],
               ),

@@ -45,6 +45,8 @@ class User(Base):
     email = Column(String, unique=True, index=True)
     hashed_password = Column(String)
     is_active = Column(Boolean, default=True)
+    biometric_enabled = Column(Boolean, default=False)  # Флаг включения биометрии
+    avatar_url = Column(String, nullable=True)  # URL аватара пользователя
     
     contacts = relationship("Contact", foreign_keys="Contact.user_id", back_populates="user")
     contact_of = relationship("Contact", foreign_keys="Contact.contact_id", back_populates="contact")
@@ -73,13 +75,32 @@ class UserLogin(BaseModel):
     username: str
     password: str
 
+class BiometricLogin(BaseModel):
+    username: str
+
 class UserResponse(BaseModel):
     id: int
     username: str
     email: str
+    avatar_url: Optional[str] = None
     
     class Config:
         from_attributes = True
+
+class UserUpdate(BaseModel):
+    username: Optional[str] = None
+    email: Optional[str] = None
+
+class PasswordChange(BaseModel):
+    old_password: str
+    new_password: str
+    confirm_password: str
+
+class AvatarUpload(BaseModel):
+    avatar_url: str
+
+class AccountDelete(BaseModel):
+    password: str
 
 class ContactAdd(BaseModel):
     username: str
@@ -89,6 +110,7 @@ class ContactResponse(BaseModel):
     username: str
     email: str
     is_accepted: bool
+    avatar_url: Optional[str] = None
     
     class Config:
         from_attributes = True
@@ -246,7 +268,8 @@ async def register(user_data: UserCreate, db: Session = Depends(get_db)):
             "user": {
                 "id": db_user.id,
                 "username": db_user.username,
-                "email": db_user.email
+                "email": db_user.email,
+                "avatar_url": db_user.avatar_url
             }
         }
     except HTTPException:
@@ -274,7 +297,8 @@ async def login(user_data: UserLogin, db: Session = Depends(get_db)):
         "user": {
             "id": user.id,
             "username": user.username,
-            "email": user.email
+            "email": user.email,
+            "avatar_url": user.avatar_url
         }
     }
 
@@ -283,8 +307,170 @@ async def get_current_user_info(current_user: User = Depends(get_current_user)):
     return UserResponse(
         id=current_user.id,
         username=current_user.username,
-        email=current_user.email
+        email=current_user.email,
+        avatar_url=current_user.avatar_url
     )
+
+@app.put("/api/profile/update")
+async def update_profile(
+    user_update: UserUpdate,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Обновить профиль пользователя"""
+    # Проверка уникальности username
+    if user_update.username and user_update.username != current_user.username:
+        existing_user = db.query(User).filter(User.username == user_update.username).first()
+        if existing_user:
+            raise HTTPException(status_code=400, detail="Username already taken")
+        current_user.username = user_update.username
+    
+    # Проверка уникальности email
+    if user_update.email and user_update.email != current_user.email:
+        existing_user = db.query(User).filter(User.email == user_update.email).first()
+        if existing_user:
+            raise HTTPException(status_code=400, detail="Email already taken")
+        current_user.email = user_update.email
+    
+    db.commit()
+    db.refresh(current_user)
+    
+    return UserResponse(
+        id=current_user.id,
+        username=current_user.username,
+        email=current_user.email,
+        avatar_url=current_user.avatar_url
+    )
+
+@app.post("/api/profile/change-password")
+async def change_password(
+    password_data: PasswordChange,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Изменить пароль пользователя"""
+    # Проверка старого пароля
+    if not verify_password(password_data.old_password, current_user.hashed_password):
+        raise HTTPException(status_code=401, detail="Incorrect old password")
+    
+    # Проверка совпадения новых паролей
+    if password_data.new_password != password_data.confirm_password:
+        raise HTTPException(status_code=400, detail="New passwords do not match")
+    
+    # Проверка длины пароля
+    if len(password_data.new_password) < 6:
+        raise HTTPException(status_code=400, detail="Password must be at least 6 characters")
+    
+    # Обновление пароля
+    current_user.hashed_password = get_password_hash(password_data.new_password)
+    db.commit()
+    
+    return {"message": "Password changed successfully"}
+
+@app.delete("/api/profile/avatar")
+async def delete_avatar(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Удалить аватар пользователя"""
+    current_user.avatar_url = None
+    db.commit()
+    
+    return {"message": "Avatar deleted successfully"}
+
+@app.post("/api/profile/avatar")
+async def upload_avatar(
+    avatar_data: AvatarUpload,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Обновить аватар пользователя"""
+    current_user.avatar_url = avatar_data.avatar_url
+    db.commit()
+    db.refresh(current_user)
+    
+    return UserResponse(
+        id=current_user.id,
+        username=current_user.username,
+        email=current_user.email,
+        avatar_url=current_user.avatar_url
+    )
+
+@app.delete("/api/profile/delete")
+async def delete_account(
+    delete_data: AccountDelete,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Удалить аккаунт пользователя"""
+    # Проверка пароля
+    if not verify_password(delete_data.password, current_user.hashed_password):
+        raise HTTPException(status_code=401, detail="Incorrect password")
+    
+    # Удаляем все контакты пользователя
+    db.query(Contact).filter(
+        (Contact.user_id == current_user.id) | (Contact.contact_id == current_user.id)
+    ).delete()
+    
+    # Удаляем пользователя
+    db.delete(current_user)
+    db.commit()
+    
+    return {"message": "Account deleted successfully"}
+
+@app.post("/api/biometric/enable")
+async def enable_biometric(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Включить биометрию для текущего пользователя"""
+    current_user.biometric_enabled = True
+    db.commit()
+    return {"message": "Biometric enabled", "biometric_enabled": True}
+
+@app.post("/api/biometric/disable")
+async def disable_biometric(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db)
+):
+    """Отключить биометрию для текущего пользователя"""
+    current_user.biometric_enabled = False
+    db.commit()
+    return {"message": "Biometric disabled", "biometric_enabled": False}
+
+@app.post("/api/login/biometric")
+async def login_with_biometric(
+    login_data: BiometricLogin,
+    db: Session = Depends(get_db)
+):
+    """Вход по логину + биометрии (биометрия проверяется на клиенте)"""
+    user = db.query(User).filter(User.username == login_data.username).first()
+    
+    if not user:
+        raise HTTPException(status_code=401, detail="User not found")
+    
+    if not user.biometric_enabled:
+        raise HTTPException(
+            status_code=403, 
+            detail="Biometric authentication is not enabled for this account. Please enable it first or login with password."
+        )
+    
+    # Создаем токен для пользователя
+    access_token_expires = timedelta(minutes=ACCESS_TOKEN_EXPIRE_MINUTES)
+    access_token = create_access_token(
+        data={"sub": str(user.id)}, expires_delta=access_token_expires
+    )
+    
+    return {
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": {
+            "id": user.id,
+            "username": user.username,
+            "email": user.email,
+            "avatar_url": user.avatar_url
+        }
+    }
 
 @app.post("/api/contacts/add")
 async def add_contact(
@@ -520,7 +706,8 @@ async def get_contacts(
                 "id": contact_user.id,
                 "username": contact_user.username,
                 "email": contact_user.email,
-                "is_accepted": contact.is_accepted
+                "is_accepted": contact.is_accepted,
+                "avatar_url": contact_user.avatar_url
             })
     
     return result

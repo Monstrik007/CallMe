@@ -1,5 +1,8 @@
 import 'dart:async';
 import 'dart:ui';
+import 'dart:convert';
+import 'dart:typed_data';
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter/scheduler.dart';
 import 'package:flutter_webrtc/flutter_webrtc.dart';
@@ -14,6 +17,7 @@ import 'applications/display.dart';
 class CallScreen extends StatefulWidget {
   final int contactId;
   final String contactUsername;
+  final String? contactAvatarUrl;
   final bool isInitiator;
   final String? incomingCallId; // For incoming calls, pass the call_id from the offer
   final Map<String, dynamic>? incomingOffer; // For incoming calls, pass the offer
@@ -22,6 +26,7 @@ class CallScreen extends StatefulWidget {
     super.key,
     required this.contactId,
     required this.contactUsername,
+    this.contactAvatarUrl,
     this.isInitiator = false,
     this.incomingCallId,
     this.incomingOffer,
@@ -31,7 +36,7 @@ class CallScreen extends StatefulWidget {
   State<CallScreen> createState() => _CallScreenState();
 }
 
-class _CallScreenState extends State<CallScreen> {
+class _CallScreenState extends State<CallScreen> with SingleTickerProviderStateMixin {
   WebSocketService? _wsService;
   RTCPeerConnection? _peerConnection;
   MediaStream? _localStream;
@@ -39,6 +44,7 @@ class _CallScreenState extends State<CallScreen> {
   RTCVideoRenderer _remoteRenderer = RTCVideoRenderer();
   bool _isConnected = false;
   bool _isCallActive = false;
+  bool _hasRemoteVideo = false; // Флаг наличия видео от собеседника
   String? _callId;
   StreamSubscription? _messageSubscription;
   final List<RTCIceCandidate> _iceCandidates = [];
@@ -51,6 +57,7 @@ class _CallScreenState extends State<CallScreen> {
   Timer? _callTimer;
   Alignment _localVideoAlignment = Alignment.topRight;
   bool _showAppsPanel = false; // Показывать ли панель приложений (музыка и демонстрация экрана)
+  late AnimationController _backgroundAnimationController; // Анимация для фона
   
   // Менеджеры для приложений
   MusicManager? _musicManager;
@@ -72,6 +79,11 @@ class _CallScreenState extends State<CallScreen> {
   @override
   void initState() {
     super.initState();
+    print('CallScreen: Initializing with contactUsername = ${widget.contactUsername}, hasAvatar = ${widget.contactAvatarUrl != null && widget.contactAvatarUrl!.isNotEmpty}');
+    _backgroundAnimationController = AnimationController(
+      vsync: this,
+      duration: const Duration(seconds: 3),
+    )..repeat(); // Бесконечная цикличная анимация
     _initRenderers();
   }
   
@@ -307,31 +319,76 @@ class _CallScreenState extends State<CallScreen> {
         if (event.track.kind == 'audio') {
           print('CallScreen: Setting up audio track for playback');
           // Audio tracks should automatically play when added to a stream and enabled
+        } else if (event.track.kind == 'video') {
+          // Отслеживаем наличие видео трека
+          setState(() {
+            _hasRemoteVideo = true;
+          });
         }
         
         if (event.streams.isNotEmpty) {
           final remoteStream = event.streams[0];
           print('CallScreen: Setting remote stream to renderer, tracks: ${remoteStream.getTracks().length}');
           
+          // Проверяем наличие видео треков
+          final hasVideoTrack = remoteStream.getVideoTracks().isNotEmpty;
+          
           // Enable all remote tracks and verify they're active
           remoteStream.getTracks().forEach((track) {
             track.enabled = true;
             print('CallScreen: Remote stream track ${track.kind} enabled: ${track.enabled}, muted: ${track.muted}');
             
+            // Для видео треков проверяем состояние muted
+            if (track.kind == 'video') {
+              final videoTrack = track as MediaStreamTrack;
+              // Проверяем начальное состояние
+              if (videoTrack.muted == true) {
+                setState(() {
+                  _hasRemoteVideo = false;
+                });
+              }
+              
+              // Слушаем изменения состояния muted (когда камера включается/выключается)
+              videoTrack.onMute = () {
+                print('CallScreen: Remote video track muted');
+                setState(() {
+                  _hasRemoteVideo = false;
+                });
+              };
+              
+              videoTrack.onUnMute = () {
+                print('CallScreen: Remote video track unmuted');
+                setState(() {
+                  _hasRemoteVideo = true;
+                });
+              };
+            }
+            
             // Listen for track state changes
             track.onEnded = () {
               print('CallScreen: Remote ${track.kind} track ended');
+              if (track.kind == 'video') {
+                setState(() {
+                  _hasRemoteVideo = false;
+                });
+              }
             };
           });
           
           // Set remote stream to renderer (for video)
           _remoteRenderer.srcObject = remoteStream;
           
+          // Проверяем, что видео трек действительно активен (не muted)
+          final videoTracks = remoteStream.getVideoTracks();
+          final hasActiveVideo = videoTracks.isNotEmpty && 
+                                 videoTracks.any((track) => track.enabled && track.muted != true);
+          
           setState(() {
             _isConnected = true;
             _isCallActive = true;
+            _hasRemoteVideo = hasActiveVideo;
           });
-          print('CallScreen: Remote stream set, connected: $_isConnected');
+          print('CallScreen: Remote stream set, connected: $_isConnected, hasVideo: $_hasRemoteVideo, hasActiveVideo: $hasActiveVideo, tracks: ${videoTracks.length}');
         } else {
           print('CallScreen: WARNING - Remote track received but no streams! Track will still be enabled.');
         }
@@ -504,7 +561,7 @@ class _CallScreenState extends State<CallScreen> {
         'call_id': _callId,
       };
       
-      print('CallScreen: Sending call_offer message: $message');
+      print('CallScreen: Sending call_offer message to user ${widget.contactId}');
       _wsService?.sendMessage(message);
       print('CallScreen: Call offer sent');
     } catch (e) {
@@ -799,10 +856,30 @@ class _CallScreenState extends State<CallScreen> {
     await _musicManager?.handleMusicSeek(positionMs);
   }
 
+  ImageProvider _getAvatarImage(String? avatarUrl) {
+    if (avatarUrl == null || avatarUrl.isEmpty) {
+      return const NetworkImage('');
+    }
+    if (avatarUrl.startsWith('data:image')) {
+      // Base64 изображение
+      try {
+        final base64String = avatarUrl.split(',')[1];
+        final bytes = base64Decode(base64String);
+        return MemoryImage(Uint8List.fromList(bytes));
+      } catch (e) {
+        return const NetworkImage('');
+      }
+    } else {
+      // Обычный URL
+      return NetworkImage(avatarUrl);
+    }
+  }
+
   @override
   void dispose() {
     _callTimer?.cancel();
     _messageSubscription?.cancel();
+    _backgroundAnimationController.dispose();
     _musicManager?.dispose();
     _displayManager?.dispose();
     _localStream?.dispose();
@@ -816,7 +893,7 @@ class _CallScreenState extends State<CallScreen> {
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      backgroundColor: Colors.black,
+      backgroundColor: Colors.transparent,
       body: SafeArea(
         child: Column(
           children: [
@@ -1486,49 +1563,146 @@ class _CallScreenState extends State<CallScreen> {
             Expanded(
               child: Stack(
                 children: [
-                  _isConnected
-                      ? RTCVideoView(
-                          _remoteRenderer,
-                          mirror: false,
-                          // When remote screen sharing is active, use Contain to show full screen without cropping
-                          // When camera is off and screen sharing is active, also use Contain for better viewing
-                          objectFit: _isRemoteScreenSharing 
-                              ? RTCVideoViewObjectFit.RTCVideoViewObjectFitContain
-                              : RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
-                        )
-                      : Container(
-                          color: Colors.grey[900],
-                          child: Center(
-                            child: Column(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                CircleAvatar(
-                                  radius: 50,
-                                  child: Text(
-                                    widget.contactUsername[0].toUpperCase(),
-                                    style: const TextStyle(fontSize: 40),
-                                  ),
+                  // Фон с фото профиля - показывается всегда
+                  Positioned.fill(
+                    child: AnimatedBuilder(
+                          animation: _backgroundAnimationController,
+                          builder: (context, child) {
+                            // Плавная цикличная анимация переливающегося фона (используем синус для плавного перехода)
+                            final value = _backgroundAnimationController.value;
+                            // Используем синус для плавного циклического перехода от 0 до 1 и обратно
+                            final sinValue = (1 + math.sin(value * 2 * math.pi)) / 2; // От 0 до 1
+                            final shimmer = 0.3 + (sinValue * 0.2);
+                            
+                            return Container(
+                              width: double.infinity,
+                              height: double.infinity,
+                              decoration: BoxDecoration(
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: [
+                                    Color.lerp(
+                                      const Color(0xFF1F2937),
+                                      const Color(0xFF374151),
+                                      shimmer,
+                                    )!,
+                                    Color.lerp(
+                                      const Color(0xFF111827),
+                                      const Color(0xFF1F2937),
+                                      shimmer,
+                                    )!,
+                                    Color.lerp(
+                                      const Color(0xFF0B1120),
+                                      const Color(0xFF111827),
+                                      shimmer,
+                                    )!,
+                                  ],
+                                  stops: [
+                                    0.0,
+                                    0.5 + (sinValue - 0.5) * 0.2,
+                                    1.0,
+                                  ],
                                 ),
-                                const SizedBox(height: 16),
-                                Text(
-                                  widget.contactUsername,
-                                  style: const TextStyle(
-                                    color: Colors.white,
-                                    fontSize: 24,
-                                  ),
+                              ),
+                              child: Center(
+                                child: Column(
+                                  mainAxisAlignment: MainAxisAlignment.center,
+                                  children: [
+                                    Container(
+                                      width: 180,
+                                      height: 180,
+                                      decoration: BoxDecoration(
+                                        shape: BoxShape.circle,
+                                        boxShadow: [
+                                          BoxShadow(
+                                            color: Colors.black.withOpacity(0.3),
+                                            blurRadius: 20,
+                                            spreadRadius: 5,
+                                          ),
+                                        ],
+                                        gradient: (widget.contactAvatarUrl == null || widget.contactAvatarUrl!.isEmpty)
+                                            ? const LinearGradient(
+                                                colors: [Color(0xFF4F46E5), Color(0xFF06B6D4)],
+                                              )
+                                            : null,
+                                        image: (widget.contactAvatarUrl != null && widget.contactAvatarUrl!.isNotEmpty)
+                                            ? DecorationImage(
+                                                image: _getAvatarImage(widget.contactAvatarUrl),
+                                                fit: BoxFit.cover,
+                                                onError: (exception, stackTrace) {
+                                                  // Ignore error, will show initial
+                                                },
+                                              )
+                                            : null,
+                                      ),
+                                      child: (widget.contactAvatarUrl == null || widget.contactAvatarUrl!.isEmpty)
+                                          ? Center(
+                                              child: Text(
+                                                widget.contactUsername.isNotEmpty 
+                                                    ? widget.contactUsername[0].toUpperCase()
+                                                    : '?',
+                                                style: const TextStyle(
+                                                  fontSize: 72,
+                                                  color: Colors.white,
+                                                  fontWeight: FontWeight.bold,
+                                                ),
+                                              ),
+                                            )
+                                          : null,
+                                    ),
+                                    const SizedBox(height: 24),
+                                    Text(
+                                      widget.contactUsername,
+                                      style: const TextStyle(
+                                        color: Colors.white,
+                                        fontSize: 28,
+                                        fontWeight: FontWeight.bold,
+                                      ),
+                                    ),
+                                    const SizedBox(height: 8),
+                                    Text(
+                                      _isCallActive ? 'Соединение...' : 'Звонок',
+                                      style: TextStyle(
+                                        color: Colors.white.withOpacity(0.7),
+                                        fontSize: 16,
+                                      ),
+                                    ),
+                                  ],
                                 ),
-                                const SizedBox(height: 8),
-                                Text(
-                                  _isCallActive ? 'Соединение...' : 'Звонок',
-                                  style: const TextStyle(
-                                    color: Colors.grey,
-                                    fontSize: 16,
-                                  ),
-                                ),
-                              ],
-                            ),
-                          ),
+                              ),
+                            );
+                          },
                         ),
+                  ),
+                  // Видео поверх фона - показывается только если есть активное видео
+                  Builder(
+                    builder: (context) {
+                      // Проверяем, есть ли активное видео - проверяем не только наличие трека, но и его состояние
+                      final remoteStream = _remoteRenderer.srcObject;
+                      bool hasActiveVideo = false;
+                      if (remoteStream != null && _isConnected) {
+                        final videoTracks = remoteStream.getVideoTracks();
+                        hasActiveVideo = videoTracks.isNotEmpty && 
+                                        videoTracks.any((track) => track.enabled && track.muted != true);
+                      }
+                      
+                      // Показываем видео только если есть активное видео и не идет демонстрация экрана
+                      final showVideo = _isConnected && hasActiveVideo && !_isRemoteScreenSharing;
+                      
+                      if (showVideo) {
+                        return Positioned.fill(
+                          child: RTCVideoView(
+                            _remoteRenderer,
+                            mirror: false,
+                            objectFit: RTCVideoViewObjectFit.RTCVideoViewObjectFitCover,
+                          ),
+                        );
+                      } else {
+                        return const SizedBox.shrink();
+                      }
+                    },
+                  ),
                   // Local video (small overlay) - show only when camera is on and remote screen sharing is not active, draggable with snapping
                   // When remote screen sharing is active, hide local video to prioritize the screen
                   if (_localStream != null && !_isCameraOff && !_isRemoteScreenSharing)

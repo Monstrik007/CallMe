@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:local_auth/local_auth.dart';
 import '../../providers/auth_provider.dart';
+import '../../services/biometric_service.dart';
 import '../../widgets/glass_container.dart';
 
 class RegisterScreen extends StatefulWidget {
@@ -16,6 +18,7 @@ class _RegisterScreenState extends State<RegisterScreen> {
   final _emailController = TextEditingController();
   final _passwordController = TextEditingController();
   final _confirmPasswordController = TextEditingController();
+  final _biometricService = BiometricService();
   bool _isLoading = false;
 
   @override
@@ -41,7 +44,18 @@ class _RegisterScreenState extends State<RegisterScreen> {
       );
       
       if (mounted) {
-        Navigator.of(context).pushReplacementNamed('/contacts');
+        // Проверяем доступность биометрии и предлагаем включить
+        final biometricAvailable = await authProvider.isBiometricAvailable();
+        if (biometricAvailable) {
+          final biometricEnabled = await authProvider.isBiometricEnabled();
+          if (!biometricEnabled) {
+            _showBiometricDialog(authProvider);
+          } else {
+            Navigator.of(context).pushReplacementNamed('/contacts');
+          }
+        } else {
+          Navigator.of(context).pushReplacementNamed('/contacts');
+        }
       }
     } catch (e) {
       if (mounted) {
@@ -53,6 +67,68 @@ class _RegisterScreenState extends State<RegisterScreen> {
       if (mounted) {
         setState(() => _isLoading = false);
       }
+    }
+  }
+
+  Future<void> _showBiometricDialog(AuthProvider authProvider) async {
+    final availableBiometrics = await _biometricService.getAvailableBiometrics();
+    String biometricType = 'биометрию';
+    
+    if (availableBiometrics.contains(BiometricType.face)) {
+      biometricType = 'Face ID';
+    } else if (availableBiometrics.contains(BiometricType.fingerprint)) {
+      biometricType = 'Touch ID';
+    }
+
+    if (!mounted) return;
+    
+    final result = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('Включить быстрый вход?'),
+        content: Text(
+          'Вы можете использовать $biometricType для быстрого входа в аккаунт. '
+          'Ваши данные будут безопасно сохранены на устройстве.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(false),
+            child: const Text('Пропустить'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.of(context).pop(true),
+            child: const Text('Включить'),
+          ),
+        ],
+      ),
+    );
+
+    if (result == true && mounted) {
+      try {
+        await authProvider.enableBiometric();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('$biometricType включен для быстрого входа'),
+              backgroundColor: Colors.green,
+            ),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(
+              content: Text('Ошибка сохранения биометрии: ${e.toString()}'),
+              backgroundColor: Colors.red,
+              duration: const Duration(seconds: 4),
+            ),
+          );
+        }
+      }
+    }
+
+    if (mounted) {
+      Navigator.of(context).pushReplacementNamed('/contacts');
     }
   }
 
@@ -83,17 +159,6 @@ class _RegisterScreenState extends State<RegisterScreen> {
                     mainAxisSize: MainAxisSize.min,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
-                      Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          IconButton(
-                            onPressed: () => Navigator.of(context).pop(),
-                            icon: const Icon(Icons.arrow_back_ios_new_rounded),
-                          ),
-                          const SizedBox(width: 8),
-                        ],
-                      ),
-                      const SizedBox(height: 4),
                       const Text(
                         'Создать аккаунт',
                         style: TextStyle(

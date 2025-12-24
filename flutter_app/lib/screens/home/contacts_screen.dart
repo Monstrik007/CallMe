@@ -1,11 +1,18 @@
 import 'dart:async';
+import 'dart:convert';
+import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
+import 'package:local_auth/local_auth.dart';
+import 'package:uuid/uuid.dart';
 import '../../providers/auth_provider.dart';
 import '../../services/contacts_service.dart';
 import '../../services/websocket_service.dart';
+import '../../services/biometric_service.dart';
 import '../call/incoming_call_screen.dart';
+import '../call/outgoing_call_screen.dart';
 import '../call/call_screen.dart';
+import '../settings/profile_settings_screen.dart';
 import '../../widgets/glass_container.dart';
 
 class ContactsScreen extends StatefulWidget {
@@ -17,6 +24,7 @@ class ContactsScreen extends StatefulWidget {
 
 class _ContactsScreenState extends State<ContactsScreen> {
   final ContactsService _contactsService = ContactsService();
+  final BiometricService _biometricService = BiometricService();
   WebSocketService? _wsService;
   List<Map<String, dynamic>> _contacts = [];
   List<Map<String, dynamic>> _incomingRequests = [];
@@ -69,7 +77,7 @@ class _ContactsScreenState extends State<ContactsScreen> {
               (c) => c['id'] == fromUserId,
             );
             
-            print('ContactsScreen: Found contact: ${contact['username']}');
+            print('ContactsScreen: Found contact: ${contact['username']}, hasAvatar: ${contact['avatar_url'] != null && contact['avatar_url'].toString().isNotEmpty}');
             if (mounted) {
               // Show incoming call screen with accept/reject buttons
               final offer = message['offer'];
@@ -78,6 +86,7 @@ class _ContactsScreenState extends State<ContactsScreen> {
                   builder: (_) => IncomingCallScreen(
                     contactId: fromUserId,
                     contactUsername: contact['username'] ?? 'Unknown',
+                    contactAvatarUrl: contact['avatar_url'],
                     callId: callId,
                     offer: offer ?? {},
                   ),
@@ -254,6 +263,9 @@ class _ContactsScreenState extends State<ContactsScreen> {
           _isLoading = false;
         });
         print('ContactsScreen: Contacts loaded - contacts: ${contacts.length}, incoming: ${incoming.length}, outgoing: ${outgoing.length}');
+        for (var contact in contacts) {
+          print('ContactsScreen: Contact ${contact['username']} - avatar_url: ${contact['avatar_url']}');
+        }
       }
     } catch (e) {
       print('ContactsScreen: Error loading contacts: $e');
@@ -430,6 +442,194 @@ class _ContactsScreenState extends State<ContactsScreen> {
     );
   }
 
+  Future<void> _showSettingsMenu() async {
+    if (!mounted) return;
+
+    final result = await showModalBottomSheet<String>(
+      context: context,
+      backgroundColor: Colors.transparent,
+      builder: (context) => Container(
+        decoration: BoxDecoration(
+          color: const Color(0xFF1F2937),
+          borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            ListTile(
+              leading: const Icon(Icons.person),
+              title: const Text('Профиль'),
+              onTap: () => Navigator.pop(context, 'profile'),
+            ),
+            FutureBuilder<bool>(
+              future: _biometricService.isBiometricAvailable(),
+              builder: (context, snapshot) {
+                if (snapshot.data == true) {
+                  return ListTile(
+                    leading: const Icon(Icons.fingerprint),
+                    title: const Text('Биометрия'),
+                    onTap: () => Navigator.pop(context, 'biometric'),
+                  );
+                }
+                return const SizedBox.shrink();
+              },
+            ),
+            const Divider(),
+            ListTile(
+              leading: const Icon(Icons.close),
+              title: const Text('Закрыть'),
+              onTap: () => Navigator.pop(context),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    if (result == 'profile' && mounted) {
+      Navigator.of(context).push(
+        MaterialPageRoute(
+          builder: (_) => const ProfileSettingsScreen(),
+        ),
+      );
+    } else if (result == 'biometric' && mounted) {
+      _handleBiometricSettings();
+    }
+  }
+
+  Future<void> _handleBiometricSettings() async {
+    final authProvider = Provider.of<AuthProvider>(context, listen: false);
+    final biometricAvailable = await authProvider.isBiometricAvailable();
+    
+    if (!biometricAvailable) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('Биометрия недоступна на этом устройстве')),
+        );
+      }
+      return;
+    }
+
+    final biometricEnabled = await authProvider.isBiometricEnabled();
+    final availableBiometrics = await _biometricService.getAvailableBiometrics();
+    String biometricType = 'биометрию';
+    
+    if (availableBiometrics.contains(BiometricType.face)) {
+      biometricType = 'Face ID';
+    } else if (availableBiometrics.contains(BiometricType.fingerprint)) {
+      biometricType = 'Touch ID';
+    }
+
+    if (!mounted) return;
+
+    if (biometricEnabled) {
+      // Отключить биометрию
+      final confirm = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+          title: const Text('Отключить биометрию?'),
+          content: Text('Вы уверены, что хотите отключить $biometricType?'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(false),
+              child: const Text('Отмена'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.of(context).pop(true),
+              child: const Text('Отключить'),
+            ),
+          ],
+        ),
+      );
+
+      if (confirm == true && mounted) {
+        try {
+          await authProvider.disableBiometric();
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('$biometricType отключен')),
+            );
+          }
+        } catch (e) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              SnackBar(content: Text('Ошибка: ${e.toString()}')),
+            );
+          }
+        }
+      }
+    } else {
+      // Включить биометрию
+      try {
+        await authProvider.enableBiometric();
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('$biometricType включен для быстрого входа')),
+          );
+        }
+      } catch (e) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text('Ошибка: ${e.toString()}')),
+          );
+        }
+      }
+    }
+  }
+
+  ImageProvider _getAvatarImage(String? avatarUrl) {
+    if (avatarUrl == null || avatarUrl.isEmpty) {
+      return const NetworkImage('');
+    }
+    if (avatarUrl.startsWith('data:image')) {
+      try {
+        final base64String = avatarUrl.split(',')[1];
+        final bytes = base64Decode(base64String);
+        return MemoryImage(Uint8List.fromList(bytes));
+      } catch (e) {
+        print('Error decoding base64 image: $e');
+        return const NetworkImage('');
+      }
+    } else {
+      return NetworkImage(avatarUrl);
+    }
+  }
+
+  Widget _buildContactAvatar(String? avatarUrl, String username) {
+    return Container(
+      width: 44,
+      height: 44,
+      decoration: BoxDecoration(
+        shape: BoxShape.circle,
+        gradient: (avatarUrl == null || avatarUrl.isEmpty)
+            ? const LinearGradient(
+                colors: [Color(0xFF4F46E5), Color(0xFF06B6D4)],
+              )
+            : null,
+        image: (avatarUrl != null && avatarUrl.isNotEmpty)
+            ? DecorationImage(
+                image: _getAvatarImage(avatarUrl),
+                fit: BoxFit.cover,
+                onError: (exception, stackTrace) {
+                  // Ignore error, will show initial
+                },
+              )
+            : null,
+      ),
+      child: (avatarUrl == null || avatarUrl.isEmpty)
+          ? Center(
+              child: Text(
+                username.isNotEmpty ? username[0].toUpperCase() : '?',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontSize: 20,
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            )
+          : null,
+    );
+  }
+
   void _startCall(Map<String, dynamic> contact) {
     // Only allow calls to accepted friends
     if (contact['is_accepted'] != true) {
@@ -439,12 +639,18 @@ class _ContactsScreenState extends State<ContactsScreen> {
       return;
     }
     
+    print('ContactsScreen: Starting call to ${contact['username']}, hasAvatar: ${contact['avatar_url'] != null && contact['avatar_url'].toString().isNotEmpty}');
+    
+    // Generate call_id
+    final callId = const Uuid().v4();
+    
     Navigator.of(context).push(
       MaterialPageRoute(
-        builder: (_) => CallScreen(
+        builder: (_) => OutgoingCallScreen(
           contactId: contact['id'],
           contactUsername: contact['username'],
-          isInitiator: true,
+          contactAvatarUrl: contact['avatar_url'],
+          callId: callId,
         ),
       ),
     );
@@ -460,10 +666,28 @@ class _ContactsScreenState extends State<ContactsScreen> {
 
   @override
   Widget build(BuildContext context) {
+    final authProvider = Provider.of<AuthProvider>(context);
+    final currentUser = authProvider.user;
+    final username = currentUser?['username'] ?? 'Пользователь';
+    
     return Scaffold(
       extendBodyBehindAppBar: true,
       appBar: AppBar(
-        title: const Text('Контакты'),
+        automaticallyImplyLeading: false, // Убираем автоматическую кнопку "назад"
+        title: ShaderMask(
+          shaderCallback: (bounds) => const LinearGradient(
+            colors: [Color(0xFF4F46E5), Color(0xFF06B6D4)],
+          ).createShader(bounds),
+          child: Text(
+            username,
+            style: const TextStyle(
+              fontSize: 20,
+              fontWeight: FontWeight.w800,
+              letterSpacing: 0.5,
+              color: Colors.white,
+            ),
+          ),
+        ),
         actions: [
           Stack(
             children: [
@@ -502,6 +726,11 @@ class _ContactsScreenState extends State<ContactsScreen> {
             icon: const Icon(Icons.person_add_alt_1_rounded),
             onPressed: _showAddContactDialog,
             tooltip: 'Добавить контакт',
+          ),
+          IconButton(
+            icon: const Icon(Icons.settings),
+            onPressed: _showSettingsMenu,
+            tooltip: 'Настройки',
           ),
           IconButton(
             icon: const Icon(Icons.logout_rounded),
@@ -567,26 +796,7 @@ class _ContactsScreenState extends State<ContactsScreen> {
                           padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 16),
                           child: Row(
                             children: [
-                              Container(
-                                width: 44,
-                                height: 44,
-                                decoration: const BoxDecoration(
-                                  shape: BoxShape.circle,
-                                  gradient: LinearGradient(
-                                    colors: [Color(0xFF4F46E5), Color(0xFF06B6D4)],
-                                  ),
-                                ),
-                                child: Center(
-                                  child: Text(
-                                    username[0].toUpperCase(),
-                                    style: const TextStyle(
-                                      color: Colors.white,
-                                      fontSize: 20,
-                                      fontWeight: FontWeight.w600,
-                                    ),
-                                  ),
-                                ),
-                              ),
+                              _buildContactAvatar(contact['avatar_url'], username),
                               const SizedBox(width: 12),
                               Expanded(
                                 child: Column(
